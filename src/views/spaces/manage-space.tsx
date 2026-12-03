@@ -10,10 +10,13 @@ import { PermissionButton } from "../../components/ui/permission-button.jsx";
 import { Spinner } from "../../components/ui/states.jsx";
 import {
   deleteSpace as deleteSpaceRequest,
+  exportSpaceMeta,
+  parseSpaceUri,
   type SpaceInfo,
   updateSpace,
 } from "../../lib/spaces.js";
 import { useSpacesAuth } from "./context.jsx";
+import { downloadFile, starFileName } from "./download.js";
 import {
   defaultSpaceSettings,
   parseSpaceSettings,
@@ -33,6 +36,7 @@ export const ManageSpaceDialog = (props: {
   const [openDelete, setOpenDelete] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [deleting, setDeleting] = createSignal(false);
+  const [exporting, setExporting] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   const [settings, setSettings] = createStore(defaultSpaceSettings());
   const editableSettings = createMemo(() => spaceSettingsFromInfo(props.info));
@@ -80,6 +84,18 @@ export const ManageSpaceDialog = (props: {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  /** The policy and member list, which a move to another PDS takes along with the records. */
+  const exportSpace = async () => {
+    if (exporting()) return;
+    setExporting(true);
+    const parsed = parseSpaceUri(props.space);
+    await downloadFile(
+      () => exportSpaceMeta(auth(), props.space),
+      starFileName("space", parsed?.type ?? "", parsed?.skey ?? ""),
+    );
+    setExporting(false);
   };
 
   const deleteSpace = async () => {
@@ -182,15 +198,23 @@ export const ManageSpaceDialog = (props: {
               </Show>
 
               <div class="flex w-full justify-between gap-2">
-                <Button
-                  disabled={submitting() || deleting()}
-                  onClick={() => setOpenDelete(true)}
-                  classList={{
-                    "border-red-300! text-red-500! hover:bg-red-50! active:bg-red-100! dark:border-red-800! dark:text-red-400! dark:hover:bg-red-950/30! dark:active:bg-red-950/50!": true,
-                  }}
-                >
-                  Delete
-                </Button>
+                <div class="flex gap-2">
+                  <Button
+                    disabled={submitting() || deleting()}
+                    onClick={() => setOpenDelete(true)}
+                    classList={{
+                      "border-red-300! text-red-500! hover:bg-red-50! active:bg-red-100! dark:border-red-800! dark:text-red-400! dark:hover:bg-red-950/30! dark:active:bg-red-950/50!": true,
+                    }}
+                  >
+                    Delete
+                  </Button>
+                  <Button disabled={exporting()} onClick={() => void exportSpace()}>
+                    <Show when={exporting()} fallback={<span class="iconify lucide--download" />}>
+                      <Spinner />
+                    </Show>
+                    Export
+                  </Button>
+                </div>
                 <Show when={editableSettings()}>
                   <Button type="submit" disabled={submitting()} variant="primary">
                     <Show when={submitting()}>

@@ -723,12 +723,12 @@ const PermissionRow = (props: { permission: LexiconPermission; index: number }) 
   );
 };
 
-/** What a record key type means, for its tooltip. */
-const describeRecordKey = (key: string) => {
-  if (key === "tid") return "TID (timestamp ID): based on when the record was created";
+/** What a record or space key type means, for its tooltip. */
+const describeKey = (key: string, of: "record" | "space") => {
+  if (key === "tid") return `TID (timestamp ID): based on when the ${of} was created`;
   if (key === "nsid") return "An NSID, e.g. com.example.thing";
-  if (key === "any") return "Any valid record key";
-  if (key.startsWith("literal:")) return `Always "${key.slice(8)}": one record per account`;
+  if (key === "any") return `Any valid ${of} key`;
+  if (key.startsWith("literal:")) return `Always "${key.slice(8)}": one ${of} per account`;
   return undefined;
 };
 
@@ -796,8 +796,13 @@ const DefSection = (props: {
 
         <Show when={props.def.key}>
           {(key) => (
-            <span class={INFO_LINE_CLASS} title={describeRecordKey(key())}>
-              Record key: <span class={`font-mono ${VALUE_CLASS}`}>{key()}</span>
+            <span
+              class={INFO_LINE_CLASS}
+              title={describeKey(key(), props.def.type === "space" ? "space" : "record")}
+            >
+              {/* A space type's key is the recommended kind of key for its spaces. */}
+              {props.def.type === "space" ? "Space key" : "Record key"}:{" "}
+              <span class={`font-mono ${VALUE_CLASS}`}>{key()}</span>
             </span>
           )}
         </Show>

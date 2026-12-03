@@ -2,16 +2,25 @@ import type { Nsid } from "@atcute/lexicons";
 import { A, useLocation, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js";
 
+import { SPACE_MANAGE_SPACES_SCOPE_ID } from "../../auth/scope-utils.js";
 import DidHoverCard from "../../components/hover-card/did.jsx";
 import { timestampFromRkey } from "../../components/repo/record-row.jsx";
 import { Button } from "../../components/ui/button.jsx";
+import { IconButton } from "../../components/ui/icon-button.jsx";
 import { NestedLayout } from "../../components/ui/nested-layout.jsx";
+import { addNotification } from "../../components/ui/notification.jsx";
 import { Spinner, EmptyState, ErrorNotice, LoadingState } from "../../components/ui/states.jsx";
 import { Tabs } from "../../components/ui/tabs.jsx";
 import { localDateFromTimestamp, relativeTimeFromTimestamp } from "../../lib/format.js";
 import { LoadMoreSentinel } from "../../lib/infinite-scroll.jsx";
 import { resolveRawLexicon } from "../../lib/lexicon.js";
-import { getSpaceInfo, listSpaceRepos, type SpaceInfo, type SpaceRepo } from "../../lib/spaces.js";
+import {
+  getSpaceInfo,
+  listSpaceRepos,
+  removeSpaceWriter,
+  type SpaceInfo,
+  type SpaceRepo,
+} from "../../lib/spaces.js";
 import {
   makeSpacePath,
   makeSpaceRef,
@@ -51,6 +60,30 @@ const SpaceView = () => {
   const space = () => makeSpaceRef(params.spaceAuthority!, params.spaceType!, params.skey!);
   const spacePath = () => makeSpacePath(params.spaceAuthority!, params.spaceType!, params.skey!);
   const showingDetails = () => location.hash === "#details";
+  const isAuthority = () => params.spaceAuthority === auth().sub;
+  const [removing, setRemoving] = createSignal<string>();
+
+  const removeWriter = async (did: string) => {
+    if (removing()) return;
+    setRemoving(did);
+    try {
+      await removeSpaceWriter(auth(), space(), did);
+      setRepos((current) => current.filter((repo) => repo.did !== did));
+      addNotification({
+        message: "Removed from the writers. They’re added back if they write here again.",
+        type: "success",
+        duration: 4000,
+      });
+    } catch (err) {
+      addNotification({
+        message: err instanceof Error ? err.message : "Could not remove the writer",
+        type: "error",
+        duration: 5000,
+      });
+    } finally {
+      setRemoving(undefined);
+    }
+  };
 
   const orderedRepos = createMemo(() =>
     [...repos()].sort((a, b) => {
@@ -229,7 +262,7 @@ const SpaceView = () => {
                   // The repo's revision is a TID, so it says when they last wrote here.
                   const lastChange = timestampFromRkey(repo.rev);
                   return (
-                    <li>
+                    <li class="flex items-center gap-1">
                       <DidHoverCard
                         did={repo.did}
                         class="flex w-full min-w-0 items-center rounded hover:bg-neutral-200 active:bg-neutral-300 dark:hover:bg-neutral-800 dark:active:bg-neutral-700"
@@ -278,6 +311,21 @@ const SpaceView = () => {
                           </A>
                         )}
                       />
+                      <Show when={isAuthority() && repo.did !== auth().sub && !writersDenied()}>
+                        <div class="shrink-0">
+                          <IconButton
+                            icon={
+                              removing() === repo.did
+                                ? "lucide--loader-circle animate-spin"
+                                : "lucide--user-minus"
+                            }
+                            label="Remove from writers"
+                            scope={SPACE_MANAGE_SPACES_SCOPE_ID}
+                            disabled={!!removing()}
+                            onClick={() => void removeWriter(repo.did)}
+                          />
+                        </div>
+                      </Show>
                     </li>
                   );
                 }}

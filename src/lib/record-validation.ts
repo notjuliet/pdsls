@@ -1,11 +1,11 @@
-import { lexLang, lexUserType, type LexiconDoc } from "@atcute/lexicon-doc";
+import type { LexiconDoc } from "@atcute/lexicon-doc";
 import { RecordValidator } from "@atcute/lexicon-doc/validations";
 import type { Nsid } from "@atcute/lexicons";
 import { isNsid } from "@atcute/lexicons/syntax";
 import type { Issue } from "@atcute/lexicons/validations";
-import * as v from "valibot";
 
 import { formatSizeLimit } from "./format.js";
+import { isSpaceUri, safeParseLexiconDoc } from "./lexicon-doc.js";
 import { resolveLexicon } from "./lexicon.js";
 
 interface RecordSchemaValidation {
@@ -126,34 +126,8 @@ const resolveAllLexicons = async (
 /** Lexicon records are checked as lexicon documents, which their own lexicon can't fully describe. */
 export const isLexiconRecord = (collection: string) => collection === "com.atproto.lexicon.schema";
 
-/**
- * A permissioned space's type: its record key and the collections kept in it. Newer than
- * @atcute/lexicon-doc, which would otherwise reject the def as an unknown type.
- */
-const lexSpace = v.looseObject({
-  type: v.literal("space"),
-  description: v.optional(v.string()),
-  title: v.optional(v.string()),
-  "title:lang": v.optional(lexLang),
-  key: v.optional(v.string()),
-  collections: v.optional(
-    v.array(
-      v.custom<string>((input) => typeof input === "string" && isNsid(input), "invalid NSID"),
-    ),
-  ),
-});
-
-/** @atcute/lexicon-doc's lexiconDoc, with space defs allowed too. */
-const lexiconRecord = v.looseObject({
-  lexicon: v.literal(1),
-  id: v.custom<string>((input) => typeof input === "string" && isNsid(input), "invalid NSID"),
-  revision: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
-  description: v.optional(v.string()),
-  defs: v.record(v.string(), v.union([lexUserType, lexSpace])),
-});
-
 export const validateLexiconRecord = (value: unknown): RecordSchemaValidation => {
-  const result = v.safeParse(lexiconRecord, value);
+  const result = safeParseLexiconDoc(value);
   return result.success
     ? { valid: true }
     : {
@@ -170,6 +144,20 @@ export const prefetchRecordLexicons = (collection: string) => {
   if (isNsid(collection) && !isLexiconRecord(collection)) void resolveAllLexicons(collection);
 };
 
+/** Whether the value at an issue's path is a space URI. */
+const isSpaceUriAt = (input: unknown, path: readonly (string | number)[]) => {
+  let value = input;
+  for (const key of path) {
+    if (value === null || typeof value !== "object") return false;
+    value = (value as Record<string | number, unknown>)[key];
+  }
+  return typeof value === "string" && isSpaceUri(value);
+};
+
+/** The validator's own message for an issue: the field's path, then what's wrong with it. */
+const describeFirstIssue = (issue: Issue) =>
+  `${["", ...issue.path].join("/")}: ${describeIssue(issue)}`;
+
 /** Checks a record against its published lexicons; throws only when they can't be resolved. */
 export const validateResolvedRecordSchema = async (
   collection: string,
@@ -183,15 +171,28 @@ export const validateResolvedRecordSchema = async (
     throw new Error(`Unable to resolve Lexicon documents: ${[...failed].join(", ")}`);
   }
 
+  const input = { key: rkey || null, object: value };
   const validator = new RecordValidator(Object.fromEntries(resolved), collection);
-  const result = validator.try({ key: rkey || null, object: value });
+  const result = validator.try(input);
   if (result.ok) return { valid: true };
+
+  // The `at-uri` format allows space URIs, which the validator doesn't know yet.
+  const issues = result.issues.filter(
+    (issue) =>
+      !(
+        issue.code === "invalid_string_format" &&
+        issue.expected === "at-uri" &&
+        isSpaceUriAt(input, issue.path)
+      ),
+  );
+  if (issues.length === 0) return { valid: true };
   return {
     valid: false,
-    error: result.message,
+    // The validator's message describes its first issue, unless that one was dropped above.
+    error: issues.length === result.issues.length ? result.message : describeFirstIssue(issues[0]),
     // Paths start at the validator's own input: the record is `object`, beside its record `key`.
     // Only the record's own issues have a field to show on; a bad key is in `error` above.
-    issues: result.issues
+    issues: issues
       .filter((issue) => issue.path[0] === "object")
       .map((issue) => ({ ...issue, path: issue.path.slice(1) })),
   };

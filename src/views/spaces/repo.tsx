@@ -1,13 +1,22 @@
 import { type RouteSectionProps, useLocation, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, Show } from "solid-js";
 
+import { SPACE_MANAGE_RECORDS_SCOPE_ID } from "../../auth/scope-utils.js";
 import { CollectionList } from "../../components/repo/collection-list.jsx";
 import { Button } from "../../components/ui/button.jsx";
+import { IconButton } from "../../components/ui/icon-button.jsx";
+import { Modal } from "../../components/ui/modal.jsx";
 import { NestedLayout } from "../../components/ui/nested-layout.jsx";
+import { addNotification } from "../../components/ui/notification.jsx";
 import { Spinner, EmptyState, ErrorNotice, LoadingState } from "../../components/ui/states.jsx";
 import { Tabs } from "../../components/ui/tabs.jsx";
 import { LoadMoreSentinel } from "../../lib/infinite-scroll.jsx";
-import { listSpaceRecords, type SpaceRecord } from "../../lib/spaces.js";
+import {
+  clearSpaceRecords,
+  downloadSpaceRepo,
+  listSpaceRecords,
+  type SpaceRecord,
+} from "../../lib/spaces.js";
 import { SpaceBlobList } from "./blobs.jsx";
 import {
   makeSpaceCollectionPath,
@@ -17,6 +26,7 @@ import {
   useSpacesAuth,
 } from "./context.jsx";
 import { SpaceRecordEditor } from "./create-record.jsx";
+import { downloadFile, starFileName } from "./download.js";
 
 const SpaceRepoView = () => {
   const auth = useSpacesAuth();
@@ -31,6 +41,9 @@ const SpaceRepoView = () => {
   const [loaded, setLoaded] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string>();
+  const [downloading, setDownloading] = createSignal(false);
+  const [confirmClear, setConfirmClear] = createSignal(false);
+  const [clearing, setClearing] = createSignal(false);
   let activeKey = "";
   let requestVersion = 0;
 
@@ -70,6 +83,35 @@ const SpaceRepoView = () => {
     }
   };
 
+  const download = async () => {
+    if (downloading()) return;
+    setDownloading(true);
+    await downloadFile(
+      () => downloadSpaceRepo(auth(), space(), repo()),
+      starFileName(repo(), params.spaceType!, params.skey!),
+    );
+    setDownloading(false);
+  };
+
+  const clearRecords = async () => {
+    if (clearing()) return;
+    setClearing(true);
+    try {
+      await clearSpaceRecords(auth(), space());
+      setConfirmClear(false);
+      addNotification({ message: "Your records were deleted", type: "success", duration: 3000 });
+    } catch (err) {
+      addNotification({
+        message: err instanceof Error ? err.message : "Could not delete your records",
+        type: "error",
+        duration: 5000,
+      });
+    } finally {
+      setClearing(false);
+      spaceRecords.invalidateRecords();
+    }
+  };
+
   createEffect(() => {
     const key = `${auth().sub}\n${space()}\n${repo()}\n${spaceRecords.recordsVersion()}`;
     if (key !== activeKey) {
@@ -97,16 +139,54 @@ const SpaceRepoView = () => {
             ]}
             active={selectedTab()}
           />
-          <Show when={selectedTab() === "collections" && repo() === auth().sub}>
-            <SpaceRecordEditor
-              authority={params.spaceAuthority!}
-              type={params.spaceType!}
-              skey={params.skey!}
-              space={space()}
-              label="Create"
+          <div class="flex items-center gap-1">
+            <IconButton
+              icon={downloading() ? "lucide--loader-circle animate-spin" : "lucide--download"}
+              label="Download repo"
+              disabled={downloading()}
+              onClick={() => void download()}
             />
-          </Show>
+            <Show when={selectedTab() === "collections" && repo() === auth().sub}>
+              <Show when={records().length > 0}>
+                <IconButton
+                  icon="lucide--trash-2"
+                  label="Delete all your records"
+                  scope={SPACE_MANAGE_RECORDS_SCOPE_ID}
+                  onClick={() => setConfirmClear(true)}
+                />
+              </Show>
+              <SpaceRecordEditor
+                authority={params.spaceAuthority!}
+                type={params.spaceType!}
+                skey={params.skey!}
+                space={space()}
+                label="Create"
+              />
+            </Show>
+          </div>
         </div>
+
+        <Modal
+          open={confirmClear()}
+          onClose={() => !clearing() && setConfirmClear(false)}
+          contentClass="w-[calc(100%-1rem)] max-w-sm"
+        >
+          <h2 class="mb-2 font-semibold">Delete all your records?</h2>
+          <p class="text-sm text-neutral-600 dark:text-neutral-400">
+            Every record you’ve written in this Space will be deleted. This cannot be undone.
+          </p>
+          <div class="mt-3 flex justify-end gap-2">
+            <Button disabled={clearing()} onClick={() => setConfirmClear(false)}>
+              Cancel
+            </Button>
+            <Button disabled={clearing()} onClick={() => void clearRecords()} variant="danger">
+              <Show when={clearing()}>
+                <Spinner />
+              </Show>
+              {clearing() ? "Deleting…" : "Delete all"}
+            </Button>
+          </div>
+        </Modal>
 
         <Show when={selectedTab() === "collections"}>
           <Show when={loading() && !loaded()}>

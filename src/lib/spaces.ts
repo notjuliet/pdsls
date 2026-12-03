@@ -100,11 +100,11 @@ export interface GetSpaceRecordResult {
   cid: string;
   value: JSONType;
   /** Present on records fetched with a space credential, for verifySpaceRecord. */
-  mac?: SpaceRecordMac;
+  mac?: SpaceMac;
 }
 
-interface SpaceRecordMac {
-  /** The `Atproto-Space-Record` response header, which the MAC covers. */
+interface SpaceMac {
+  /** The response header the MAC covers, e.g. `Atproto-Space-Record`. */
   covered: string | null;
   signatureInput: string | null;
   signature: string | null;
@@ -344,6 +344,18 @@ const acquireSpaceCredential = async (
     }
     if (isObject(data) && data.error === "SpaceDeleted") {
       throw new Error("This Space has been deleted");
+    }
+    if (isObject(data) && data.error === "InvalidDelegationToken") {
+      throw new Error(`${message}. The Space host didn't accept your PDS's delegation token.`);
+    }
+    if (isObject(data) && data.error === "InvalidClientAttestation") {
+      throw new Error(`${message}. This Space requires an attested application.`);
+    }
+    if (isObject(data) && data.error === "RepoTakendown") {
+      throw new Error("This Space's owner has been taken down");
+    }
+    if (isObject(data) && data.error === "RepoDeactivated") {
+      throw new Error("This Space's owner has deactivated their account");
     }
     throw new Error(message);
   }
@@ -798,7 +810,7 @@ export const getSpaceRecord = async (
   rkey: string,
 ): Promise<GetSpaceRecordResult> => {
   const [pds, keyShare] = await Promise.all([resolveRepoHost(repo), createKeyShare()]);
-  const signatureParams = recordMacParams(keyShare.did);
+  const signatureParams = macParams(RECORD_MAC_PROFILE, keyShare.did);
   const { data, headers } = await credentialRequest(
     auth,
     space,
@@ -832,16 +844,18 @@ export const getSpaceRecord = async (
   };
 };
 
-// Space records read with a credential are authenticated by a MAC: an HTTP message signature
+// Space records and commits read with a credential are authenticated by a MAC: an HTTP message signature
 // (RFC 9421) using hmac-sha256, requested with Accept-Signature. Its key is a secret shared
 // between us and the author's repo host, exported from HPKE (RFC 9180) in base mode with
 // DHKEM(P-256, HKDF-SHA256): an ephemeral key of ours against the author's #atproto_kem key.
 
 const RECORD_MAC_PROFILE = "atproto-space-record";
+/** Covers a repo's commit, on getRepo, getLatestCommit and listRepoOps. */
+const COMMIT_MAC_PROFILE = "atproto-space-commit";
 
 /** The parameters of the MAC we ask for, which the host signs under as given. */
-const recordMacParams = (keyShare: string) =>
-  `("${RECORD_MAC_PROFILE}";sf);keyid="${keyShare}";tag="${RECORD_MAC_PROFILE}"`;
+const macParams = (profile: string, keyShare: string) =>
+  `("${profile}";sf);keyid="${keyShare}";tag="${profile}"`;
 
 interface KeyShare {
   did: string;
@@ -993,37 +1007,33 @@ const parseDictionaryMembers = (field: string): Map<string, string> => {
   return members;
 };
 
-/**
- * Checks the MAC on a record: that the `Atproto-Space-Record` header names this record, and
- * that the signature under the parameters we asked for covers that header.
- */
-const checkRecordMac = async (record: GetSpaceRecordResult, kemKey: KemKey) => {
-  if (!record.mac) throw new Error("The record was not fetched with a MAC");
-  const { covered, signatureInput, signature, signatureParams, keyShare } = record.mac;
-  if (!covered || !signatureInput || !signature) {
-    throw new Error("The PDS did not return a record MAC");
+/** The fields of the header a MAC covers, as written. */
+const macFields = (mac: SpaceMac) => {
+  if (!mac.covered || !mac.signatureInput || !mac.signature) {
+    throw new Error("The PDS did not return a MAC");
   }
+  return parseDictionaryMembers(mac.covered);
+};
 
-  const fields = parseDictionaryMembers(covered);
-  if (
-    fields.get("uri") !== JSON.stringify(record.uri) ||
-    fields.get("cid") !== JSON.stringify(record.cid)
-  ) {
-    throw new Error("The record does not match its MAC");
-  }
-
+/** Whether the signature made under the parameters we asked for covers the header. */
+const verifyMac = async (
+  profile: string,
+  mac: SpaceMac,
+  fields: Map<string, string>,
+  kemKey: KemKey,
+) => {
   // Labels carry no meaning, so the MAC is the signature made under our parameters.
-  const label = [...parseDictionaryMembers(signatureInput)].find(
-    ([, params]) => params === signatureParams,
+  const label = [...parseDictionaryMembers(mac.signatureInput ?? "")].find(
+    ([, params]) => params === mac.signatureParams,
   )?.[0];
-  const mac = /^:([A-Za-z0-9+/]*)=*:$/.exec(
-    (label && parseDictionaryMembers(signature).get(label)) ?? "",
+  const signature = /^:([A-Za-z0-9+/]*)=*:$/.exec(
+    (label && parseDictionaryMembers(mac.signature ?? "").get(label)) ?? "",
   );
-  if (!mac) throw new Error("The PDS did not return a record MAC");
+  if (!signature) throw new Error("The PDS did not return a MAC");
 
   const key = await crypto.subtle.importKey(
     "raw",
-    await deriveSharedSecret(keyShare, kemKey),
+    await deriveSharedSecret(mac.keyShare, kemKey),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["verify"],
@@ -1031,10 +1041,26 @@ const checkRecordMac = async (record: GetSpaceRecordResult, kemKey: KemKey) => {
   // The `sf` flag covers the header as re-serialized from its parsed form.
   const serialized = [...fields].map(([name, value]) => `${name}=${value}`).join(", ");
   const base = [
-    `"${RECORD_MAC_PROFILE}";sf: ${serialized}`,
-    `"@signature-params": ${signatureParams}`,
+    `"${profile}";sf: ${serialized}`,
+    `"@signature-params": ${mac.signatureParams}`,
   ].join("\n");
-  return crypto.subtle.verify("HMAC", key, fromBase64(mac[1]), utf8(base));
+  return crypto.subtle.verify("HMAC", key, fromBase64(signature[1]), utf8(base));
+};
+
+/**
+ * Checks the MAC on a record: that the `Atproto-Space-Record` header names this record, and
+ * that the signature under the parameters we asked for covers that header.
+ */
+const checkRecordMac = async (record: GetSpaceRecordResult, kemKey: KemKey) => {
+  if (!record.mac) throw new Error("The record was not fetched with a MAC");
+  const fields = macFields(record.mac);
+  if (
+    fields.get("uri") !== JSON.stringify(record.uri) ||
+    fields.get("cid") !== JSON.stringify(record.cid)
+  ) {
+    throw new Error("The record does not match its MAC");
+  }
+  return verifyMac(RECORD_MAC_PROFILE, record.mac, fields, kemKey);
 };
 
 /**
@@ -1180,5 +1206,88 @@ export const getSpaceBlob = async (
     throw new Error(getErrorMessage(data, response.status));
   }
 
+  return response.blob();
+};
+
+/** Deletes every record of yours in the Space. The owner's published policy and members stay. */
+export const clearSpaceRecords = async (auth: OAuthUserAgent, space: string): Promise<void> => {
+  await oauthProcedure(auth, "com.atproto.space.clearRecords", { space, repo: auth.sub });
+};
+
+/**
+ * Takes an account off the Space's writer list. It's added back if it writes here again, so
+ * this tidies the list rather than banning anyone.
+ */
+export const removeSpaceWriter = async (
+  auth: OAuthUserAgent,
+  space: string,
+  repo: string,
+): Promise<void> => {
+  assertSpaceAuthority(auth, space, "remove writers from");
+  await oauthProcedure(auth, "com.atproto.space.removeWriter", { space, repo });
+};
+
+const STAR_TYPE = "application/vnd.dasl.star";
+
+/**
+ * Downloads a repo in the Space as a STAR archive. Its commit's MAC is checked, which shows
+ * the archive's header came from the author's repo host; the records themselves aren't
+ * checked against the commit.
+ */
+export const downloadSpaceRepo = async (
+  auth: OAuthUserAgent,
+  space: string,
+  repo: string,
+  refreshKem = false,
+): Promise<Blob> => {
+  const [pds, keyShare, session, kemKey] = await Promise.all([
+    resolveRepoHost(repo),
+    createKeyShare(),
+    getSpaceCredential(auth, space),
+    resolveKemKey(repo, refreshKem),
+  ]);
+  const signatureParams = macParams(COMMIT_MAC_PROFILE, keyShare.did);
+  const url = new URL("/xrpc/com.atproto.space.getRepo", pds);
+  url.search = new URLSearchParams({ space, repo }).toString();
+  const response = await fetch(url, {
+    headers: {
+      ...(await spaceSignatureHeaders(session.key, session.credential, repo)),
+      "accept-signature": `mac=${signatureParams}`,
+      accept: STAR_TYPE,
+    },
+  });
+  if (!response.ok) throw new SpaceRequestError(await readJson(response), response.status);
+
+  const mac: SpaceMac = {
+    covered: response.headers.get(COMMIT_MAC_PROFILE),
+    signatureInput: response.headers.get("signature-input"),
+    signature: response.headers.get("signature"),
+    signatureParams,
+    keyShare,
+  };
+  const fields = macFields(mac);
+  if (
+    fields.get("repo") !== JSON.stringify(repo) ||
+    fields.get("space") !== JSON.stringify(space)
+  ) {
+    throw new Error("The repo host returned a different repo than the one requested");
+  }
+  const archive = await response.blob();
+  if (!(await verifyMac(COMMIT_MAC_PROFILE, mac, fields, kemKey))) {
+    // The cached KEM key may have been rotated, so retry once with a fresh one.
+    if (!refreshKem) return downloadSpaceRepo(auth, space, repo, true);
+    throw new Error("The repo's commit MAC is invalid");
+  }
+  return archive;
+};
+
+/** The Space's policy and member list as a STAR archive, for moving it to another PDS. */
+export const exportSpaceMeta = async (auth: OAuthUserAgent, space: string): Promise<Blob> => {
+  assertSpaceAuthority(auth, space, "export");
+  const response = await auth.handle(
+    `/xrpc/com.atproto.space.exportSpaceMeta?${new URLSearchParams({ space })}`,
+    { headers: { accept: STAR_TYPE } },
+  );
+  if (!response.ok) throw new SpaceRequestError(await readJson(response), response.status);
   return response.blob();
 };
