@@ -13,13 +13,16 @@ import {
 import DidHoverCard from "../../components/hover-card/did";
 import { JSONValue } from "../../components/json";
 import { Button } from "../../components/ui/button";
+import { FilterInput } from "../../components/ui/filter-input";
 import { HEADING_TEXT_CLASS, InfoRow, MUTED_CLASS } from "../../components/ui/info";
 import { TagInput } from "../../components/ui/tag-input";
 import { TextInput } from "../../components/ui/text-input";
 import { addToClipboard } from "../../lib/copy";
 import { localDateFromTimestamp, sortKeys } from "../../lib/format";
+import { useFilterShortcut } from "../../lib/keyboard";
 import { websocketCloseReasons } from "../../lib/websocket";
 import { getStreamType, isChecked, STREAM_CONFIGS, STREAM_TYPES, StreamType } from "./config";
+import { compileStreamFilter } from "./filter";
 import { decodeFirehoseFrame } from "./firehose";
 import { StreamCounts, StreamStats, TOP_COLLECTION_LIMIT, TopCollections } from "./stats";
 
@@ -75,6 +78,15 @@ const shortTime = (time: string) => {
 const displayTypeOf = (streamType: StreamType, record: any) => {
   const info = STREAM_CONFIGS[streamType].parseRecord(record);
   return (info.type === "commit" || info.type === "link" ? info.action : info.type) ?? "unknown";
+};
+
+type TypeBuffers = Record<string, { record: any; seq: number }[]>;
+
+/** Keeps the latest events of a type, dropping the oldest past the list's length. */
+const pushToBuffer = (buffers: TypeBuffers, type: string, entry: { record: any; seq: number }) => {
+  const buffer = (buffers[type] ??= []);
+  buffer.push(entry);
+  if (buffer.length > LIMIT) buffer.shift();
 };
 
 const StreamRecordItem = (props: { record: any; streamType: StreamType }) => {
@@ -178,12 +190,22 @@ export const StreamView = () => {
   // Types left out of the list while the stream runs. They still count.
   const [hiddenTypes, setHiddenTypes] = createSignal<string[]>([]);
   const [currentTime, setCurrentTime] = createSignal(Date.now());
+  // What an event has to match to be listed: text, or `field:value` (see ./filter). Like hidden
+  // types, it only narrows the list: the counts are the whole stream's.
+  const [filter, setFilter] = createSignal(searchParams.filter?.toString() ?? "");
+  const [matchCount, setMatchCount] = createSignal(0);
+  const matcher = createMemo(() => compileStreamFilter(filter()));
 
   let socket: WebSocket;
   let formRef!: HTMLFormElement;
   // The latest events of each type, so hiding a busy type fills the list with the others at once,
   // and showing it again brings it straight back. `seq` keeps the arrival order across types.
-  let typeBuffers: Record<string, { record: any; seq: number }[]> = {};
+  let typeBuffers: TypeBuffers = {};
+  // The latest events that match the filter, kept apart so a rare match stays listed while
+  // busier events pass, and clearing the filter brings the whole list straight back.
+  let matchBuffers: TypeBuffers = {};
+  let matchedEventsCount = 0;
+  let filterInputRef: HTMLInputElement | undefined;
   let seq = 0;
   let rafId: number | null = null;
   let statsIntervalId: number | null = null;
@@ -238,12 +260,16 @@ export const StreamView = () => {
     const type = displayTypeOf(streamType(), record);
     typesMap[type] = (typesMap[type] || 0) + 1;
 
+    const matches = matcher();
+    const matched = !matches || matches(record);
+    if (matched) matchedEventsCount++;
+
     // Paused, the buffers hold still too, so filtering works on what was showing.
     if (!paused()) {
-      const buffer = (typeBuffers[type] ??= []);
-      buffer.push({ record, seq: seq++ });
-      if (buffer.length > LIMIT) buffer.shift();
-      if (rafId === null && !hiddenTypes().includes(type)) {
+      const entry = { record, seq: seq++ };
+      pushToBuffer(typeBuffers, type, entry);
+      if (matches && matched) pushToBuffer(matchBuffers, type, entry);
+      if (rafId === null && matched && !hiddenTypes().includes(type)) {
         rafId = requestAnimationFrame(() => {
           rafId = null;
           showLatest();
@@ -254,7 +280,7 @@ export const StreamView = () => {
 
   /** Shows the latest events of the types that aren't hidden. */
   const showLatest = () => {
-    const visible = Object.entries(typeBuffers)
+    const visible = Object.entries(matcher() ? matchBuffers : typeBuffers)
       .filter(([type]) => !hiddenTypes().includes(type))
       .flatMap(([, buffer]) => buffer)
       .sort((a, b) => a.seq - b.seq)
@@ -262,13 +288,47 @@ export const StreamView = () => {
     setRecords(visible.map((entry) => entry.record));
   };
 
-  const showCounts = () =>
+  const showCounts = () => {
     setStats((prev) => ({
       ...prev,
       totalEvents: totalEventsCount,
       collections: { ...collectionsMap },
       types: { ...typesMap },
     }));
+    setMatchCount(matchedEventsCount);
+  };
+
+  /** Lists what's kept that matches the new filter, and counts matches from here on. */
+  const changeFilter = (value: string) => {
+    setFilter(value);
+    setSearchParams({ filter: value.trim() ? value : undefined }, { replace: true });
+    // The old filter's matches are checked too, so narrowing it, say from `via:*` to
+    // `via:parfait*`, keeps rare matches that the latest events no longer hold.
+    const previous = matchBuffers;
+    matchBuffers = {};
+    matchedEventsCount = 0;
+    const matches = matcher();
+    if (matches) {
+      for (const type of new Set([...Object.keys(typeBuffers), ...Object.keys(previous)])) {
+        const bySeq = new Map(
+          [...(previous[type] ?? []), ...(typeBuffers[type] ?? [])].map((entry) => [
+            entry.seq,
+            entry,
+          ]),
+        );
+        const kept = [...bySeq.values()]
+          .filter((entry) => matches(entry.record))
+          .sort((a, b) => a.seq - b.seq)
+          .slice(-LIMIT);
+        if (kept.length > 0) matchBuffers[type] = kept;
+        matchedEventsCount += kept.length;
+      }
+    }
+    setMatchCount(matchedEventsCount);
+    showLatest();
+  };
+
+  onMount(() => useFilterShortcut(() => filterInputRef));
 
   /** Freezes the whole section, or catches it up with what came in meanwhile. */
   const togglePause = () => {
@@ -376,6 +436,9 @@ export const StreamView = () => {
         .map((type) => [type, 0]),
     );
     typeBuffers = {};
+    matchBuffers = {};
+    matchedEventsCount = 0;
+    setMatchCount(0);
     setHiddenTypes([]);
 
     setStats({
@@ -457,6 +520,9 @@ export const StreamView = () => {
         if (connected()) disconnect();
         setRecords([]);
         typeBuffers = {};
+        matchBuffers = {};
+        matchedEventsCount = 0;
+        setMatchCount(0);
         setHiddenTypes([]);
         setNotice("");
       },
@@ -686,6 +752,22 @@ export const StreamView = () => {
               </div>
             </Show>
           </div>
+          <div class="flex items-center gap-2">
+            {/* Sized like the form's inputs above: the border adds 2px that their outline doesn't. */}
+            <FilterInput
+              class="grow focus-within:border-neutral-400 dark:focus-within:border-neutral-400"
+              inputClass="min-w-0 grow py-1.25 text-sm select-none placeholder:text-sm focus:outline-none pointer-coarse:text-base"
+              inputRef={(input) => (filterInputRef = input)}
+              placeholder="Filter by text, or a field like via:parfait*"
+              value={filter()}
+              onInput={changeFilter}
+            />
+            <Show when={matcher()}>
+              <span class="shrink-0 text-xs text-neutral-500 tabular-nums dark:text-neutral-400">
+                {matchCount().toLocaleString()} matching
+              </span>
+            </Show>
+          </div>
           {/* Hides or shows a type in the list, always in the same order. Every type the stream can
               send is there from the start, so nothing moves as events come in, and the chips stay
               after disconnecting to filter what's left. One type alone has nothing to filter. */}
@@ -724,7 +806,7 @@ export const StreamView = () => {
             when={records().length > 0}
             fallback={
               <div class="rounded-lg border border-neutral-200 px-2 py-4 text-sm text-neutral-500 dark:border-neutral-700/60 dark:text-neutral-400">
-                Waiting for events…
+                {matcher() ? "No events match your filter" : "Waiting for events…"}
               </div>
             }
           >
