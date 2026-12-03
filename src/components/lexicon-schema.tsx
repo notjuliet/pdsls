@@ -55,6 +55,7 @@ const DEF_TYPE_COLORS = {
   subscription: "bg-pink-500/10 text-pink-700 dark:bg-pink-400/10 dark:text-pink-400",
   token: "bg-yellow-500/10 text-yellow-700 dark:bg-yellow-400/10 dark:text-yellow-400",
   "permission-set": "bg-cyan-500/10 text-cyan-700 dark:bg-cyan-400/10 dark:text-cyan-400",
+  space: "bg-blue-500/10 text-blue-700 dark:bg-blue-400/10 dark:text-blue-400",
   default: "bg-neutral-500/10 text-neutral-700 dark:bg-neutral-400/10 dark:text-neutral-300",
 } as const;
 
@@ -272,6 +273,8 @@ export interface LexiconDef {
   detail?: string;
   "detail:lang"?: { [lang: string]: string };
   permissions?: LexiconPermission[];
+  // Space fields
+  collections?: string[];
 }
 
 interface LexiconBody {
@@ -803,6 +806,17 @@ const DefSection = (props: {
           <p class={DESCRIPTION_CLASS}>{props.def.description}</p>
         </Show>
 
+        {/* Space: its title, with translations */}
+        <Show when={props.def.type === "space"}>
+          <For each={localizedLines("Title", props.def.title, props.def["title:lang"])}>
+            {(line) => (
+              <span class={INFO_LINE_CLASS}>
+                {line.label}: <span class={`whitespace-pre-wrap ${VALUE_CLASS}`}>{line.text}</span>
+              </span>
+            )}
+          </For>
+        </Show>
+
         {/* Permission-set: the title and detail an app shows when asking for it, with translations */}
         <Show when={props.def.type === "permission-set"}>
           <For each={localizedLines("Title", props.def.title, props.def["title:lang"])}>
@@ -839,6 +853,25 @@ const DefSection = (props: {
               )}
             >
               {(permission, index) => <PermissionRow permission={permission} index={index()} />}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      {/* Space: the collections kept in it */}
+      <Show when={props.def.type === "space" && props.def.collections?.length}>
+        <div class="flex flex-col gap-2">
+          <h4 class={SECTION_HEADING_CLASS}>Collections</h4>
+          <div class="flex flex-col gap-1">
+            <For each={props.def.collections}>
+              {(collection) => (
+                <A
+                  href={schemaHref(collection)}
+                  class="w-fit font-mono text-sm text-blue-500 hover:underline dark:text-blue-400"
+                >
+                  {collection}
+                </A>
+              )}
             </For>
           </div>
         </div>

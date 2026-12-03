@@ -1,4 +1,4 @@
-import { lexiconDoc, type LexiconDoc } from "@atcute/lexicon-doc";
+import { lexLang, lexUserType, type LexiconDoc } from "@atcute/lexicon-doc";
 import { RecordValidator } from "@atcute/lexicon-doc/validations";
 import type { Nsid } from "@atcute/lexicons";
 import { isNsid } from "@atcute/lexicons/syntax";
@@ -126,11 +126,40 @@ const resolveAllLexicons = async (
 /** Lexicon records are checked as lexicon documents, which their own lexicon can't fully describe. */
 export const isLexiconRecord = (collection: string) => collection === "com.atproto.lexicon.schema";
 
+/**
+ * A permissioned space's type: its record key and the collections kept in it. Newer than
+ * @atcute/lexicon-doc, which would otherwise reject the def as an unknown type.
+ */
+const lexSpace = v.looseObject({
+  type: v.literal("space"),
+  description: v.optional(v.string()),
+  title: v.optional(v.string()),
+  "title:lang": v.optional(lexLang),
+  key: v.optional(v.string()),
+  collections: v.optional(
+    v.array(
+      v.custom<string>((input) => typeof input === "string" && isNsid(input), "invalid NSID"),
+    ),
+  ),
+});
+
+/** @atcute/lexicon-doc's lexiconDoc, with space defs allowed too. */
+const lexiconRecord = v.looseObject({
+  lexicon: v.literal(1),
+  id: v.custom<string>((input) => typeof input === "string" && isNsid(input), "invalid NSID"),
+  revision: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
+  description: v.optional(v.string()),
+  defs: v.record(v.string(), v.union([lexUserType, lexSpace])),
+});
+
 export const validateLexiconRecord = (value: unknown): RecordSchemaValidation => {
-  const result = v.safeParse(lexiconDoc, value);
+  const result = v.safeParse(lexiconRecord, value);
   return result.success
     ? { valid: true }
-    : { valid: false, error: result.issues[0]?.message ?? "Invalid Lexicon schema record" };
+    : {
+        valid: false,
+        error: result.issues[0]?.message ?? "Invalid Lexicon schema record",
+      };
 };
 
 /**

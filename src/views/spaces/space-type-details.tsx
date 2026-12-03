@@ -39,7 +39,10 @@ export const parseSpaceTypeInfo = (schema: unknown): SpaceTypeInfo => {
   }
 
   return {
-    name: localizedName(typeof main.name === "string" ? main.name : undefined, main["name:lang"]),
+    // Published lexicons call it `title`, like a permission set's; older drafts said `name`.
+    name:
+      localizedName(typeof main.title === "string" ? main.title : undefined, main["title:lang"]) ??
+      localizedName(typeof main.name === "string" ? main.name : undefined, main["name:lang"]),
     description: typeof main.description === "string" ? main.description : undefined,
     key: typeof main.key === "string" ? main.key : undefined,
     collections: Array.isArray(main.collections)
