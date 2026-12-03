@@ -25,6 +25,7 @@ import { sortKeys } from "../lib/format.js";
 import { useRepo } from "../lib/repo-context.jsx";
 import { SchemaTabContent, useLexiconSchema } from "../lib/schema-tab.jsx";
 import { AtUri, uriTemplates } from "../lib/templates.js";
+import { xrpcErrorMessage } from "../lib/xrpc-error.js";
 
 export const RecordView = () => {
   const repo = useRepo();
@@ -106,13 +107,17 @@ export const RecordView = () => {
     const collection = params.collection!;
     const rkey = params.rkey!;
     const authRpc = new Client({ handler: agent()! });
-    await authRpc.post("com.atproto.repo.deleteRecord", {
+    const res = await authRpc.post("com.atproto.repo.deleteRecord", {
       input: {
         repo: params.repo as ActorIdentifier,
         collection: collection as `${string}.${string}.${string}`,
         rkey,
       },
     });
+    if (!res.ok) {
+      addNotification({ message: xrpcErrorMessage(res), type: "error", duration: 5000 });
+      return;
+    }
     addNotification({
       message: "Record deleted",
       type: "success",

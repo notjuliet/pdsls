@@ -8,6 +8,7 @@ import type { JSONType } from "../components/json.jsx";
 import { CollectionPage, type CollectionSource } from "../components/repo/collection-page.jsx";
 import { NestedLayout } from "../components/ui/nested-layout.jsx";
 import { useRepo } from "../lib/repo-context.jsx";
+import { xrpcErrorMessage } from "../lib/xrpc-error.js";
 
 const APPLY_WRITES_BATCH_SIZE = 200;
 
@@ -80,13 +81,23 @@ const CollectionView = () => {
                     : []),
                 ]);
                 const authRpc = new Client({ handler: agent()! });
+                const writesPerRecord = recreate ? 2 : 1;
                 for (let i = 0; i < writes.length; i += APPLY_WRITES_BATCH_SIZE) {
-                  await authRpc.post("com.atproto.repo.applyWrites", {
+                  const res = await authRpc.post("com.atproto.repo.applyWrites", {
                     input: {
                       repo: agent()!.sub,
                       writes: writes.slice(i, i + APPLY_WRITES_BATCH_SIZE),
                     },
                   });
+                  if (!res.ok) {
+                    // Earlier batches went through, so say how far it got.
+                    const done = i / writesPerRecord;
+                    const progress =
+                      done > 0
+                        ? ` Only ${done} of ${records.length} records were ${recreate ? "recreated" : "deleted"}.`
+                        : "";
+                    throw new Error(`${xrpcErrorMessage(res)}${progress}`);
+                  }
                 }
               },
             }

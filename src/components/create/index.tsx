@@ -7,6 +7,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { hasAccountScope, hasUserScope } from "../../auth/scope-utils";
 import { agent, sessions } from "../../auth/state";
 import { sortKeys } from "../../lib/format";
+import { xrpcErrorMessage } from "../../lib/xrpc-error.js";
 import { addNotification } from "../ui/notification.jsx";
 import { iconButtonClass } from "../ui/permission-button.jsx";
 import { showPermissionPrompt } from "../ui/permission-prompt";
@@ -85,7 +86,7 @@ export const RecordEditor = (props: {
         validate: write.validate,
       },
     });
-    if (!res.ok) throw new Error(`${res.data.error}: ${res.data.message}`);
+    if (!res.ok) throw new Error(xrpcErrorMessage(res));
 
     addNotification({
       message: "Record created",
@@ -127,7 +128,7 @@ export const RecordEditor = (props: {
             ],
       },
     });
-    if (!res.ok) throw new Error(`${res.data.error}: ${res.data.message}`);
+    if (!res.ok) throw new Error(xrpcErrorMessage(res));
 
     addNotification({
       message: "Record edited",
