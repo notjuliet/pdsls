@@ -6,7 +6,6 @@ import { produce } from "solid-js/store";
 
 import { ActionMenu, DropdownMenu, MenuSeparator, NavMenu } from "../components/ui/dropdown.jsx";
 import { Spinner } from "../components/ui/states.jsx";
-import { clearSpaceCredentials } from "../lib/spaces.js";
 import {
   getAvatar,
   loadHandleForSession,
@@ -46,7 +45,10 @@ export const AccountManager = (props: { onCreateRecord?: () => void }) => {
         }),
       );
       saveSessionToStorage(sessions);
-      clearSpaceCredentials(did);
+      // Loaded with the Space pages, so it's only fetched here if they may have been opened.
+      void import("../lib/spaces.js").then(({ clearSpaceCredentials }) =>
+        clearSpaceCredentials(did),
+      );
       if (currentSession === did) setAgent(undefined);
     } finally {
       setRemovingAccount();

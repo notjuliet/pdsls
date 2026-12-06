@@ -21,7 +21,6 @@ import {
   getSpaceBlob,
   getSpaceRecord,
   type GetSpaceRecordResult,
-  verifySpaceRecord,
 } from "../../lib/spaces.js";
 import {
   makeSpaceBlobPath,
@@ -44,8 +43,6 @@ export const SpaceRecordView = () => {
   const [error, setError] = createSignal<string>();
   const [openDelete, setOpenDelete] = createSignal(false);
   const [deleting, setDeleting] = createSignal(false);
-  const [validRecord, setValidRecord] = createSignal<boolean>();
-  const [verifyError, setVerifyError] = createSignal("");
   const schemaValidation = useRecordSchemaValidation(
     () => params.collection!,
     () => params.rkey!,
@@ -70,22 +67,20 @@ export const SpaceRecordView = () => {
     void schemaValidation.validate(result.value);
   };
 
-  createEffect(() => {
+  /** Loads the record; a reload keeps the current one on screen until the new one is in. */
+  const loadRecord = (reload = false) => {
     requestVersion += 1;
     const version = requestVersion;
-    setRecord(undefined);
     setError(undefined);
-    schemaValidation.reset();
-    setValidRecord(undefined);
-    setVerifyError("");
+    if (!reload) {
+      setRecord(undefined);
+      schemaValidation.reset();
+      setLoading(true);
+    }
 
-    setLoading(true);
     void getSpaceRecord(auth(), space(), repo(), params.collection!, params.rkey!)
       .then((result) => {
-        if (version === requestVersion) {
-          showRecord(result);
-          void verifyRecordIntegrity(result, version);
-        }
+        if (version === requestVersion) showRecord(result);
       })
       .catch((err) => {
         if (version === requestVersion) {
@@ -95,20 +90,9 @@ export const SpaceRecordView = () => {
       .finally(() => {
         if (version === requestVersion) setLoading(false);
       });
-  });
-
-  const verifyRecordIntegrity = async (result: GetSpaceRecordResult, version: number) => {
-    try {
-      await verifySpaceRecord(auth(), space(), repo(), params.collection!, params.rkey!, result);
-      if (version === requestVersion) setValidRecord(true);
-    } catch (err) {
-      console.error("Record verification error:", err);
-      if (version === requestVersion) {
-        setVerifyError(err instanceof Error ? err.message : String(err));
-        setValidRecord(false);
-      }
-    }
   };
+
+  createEffect(() => loadRecord());
 
   const deleteRecord = async () => {
     if (deleting() || repo() !== auth().sub) return;
@@ -163,7 +147,7 @@ export const SpaceRecordView = () => {
                 {
                   id: "info",
                   label: "Info",
-                  error: validRecord() === false || schemaValidation.valid() === false,
+                  error: !value.verified || schemaValidation.valid() === false,
                   loading: schemaValidation.resolving(),
                 },
               ]}
@@ -181,13 +165,8 @@ export const SpaceRecordView = () => {
                       rkey={params.rkey!}
                       record={value.value}
                       mode="edit"
-                      onSaved={(result, updatedRecord) => {
-                        // A saved record wasn't fetched with a MAC, so it can't be checked.
-                        requestVersion += 1;
-                        setValidRecord(undefined);
-                        setVerifyError("");
-                        showRecord({ ...result, value: updatedRecord });
-                      }}
+                      // Read back from the host, so the saved record is verified like any other.
+                      onSaved={() => loadRecord(true)}
                     />
                     <IconButton
                       icon="lucide--trash-2"
@@ -236,9 +215,7 @@ export const SpaceRecordView = () => {
                 <RecordInfo
                   uri={value.uri}
                   cid={value.cid}
-                  verification={
-                    value.mac ? { valid: validRecord(), error: verifyError() } : undefined
-                  }
+                  verification={{ valid: value.verified, error: value.verifyError ?? "" }}
                   schema={schemaValidation}
                 />
               }

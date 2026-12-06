@@ -1,5 +1,6 @@
 /* @refresh reload */
 import { Route, Router } from "@solidjs/router";
+import { lazy } from "solid-js";
 import { render } from "solid-js/web";
 
 import { restoreAfterSignIn } from "./auth/return-to.ts";
@@ -18,16 +19,19 @@ import { RecordView } from "./views/record.tsx";
 import { BlobDebugView } from "./views/repo/blob-debug.tsx";
 import { RepoLayout, repoPreload } from "./views/repo/index.tsx";
 import { Settings } from "./views/settings.tsx";
-import {
-  LegacySpaceRedirect,
-  SpaceBlobView,
-  SpaceCollectionLayout,
-  SpaceRecordView,
-  SpaceRepoLayout,
-  SpaceRouteLayout,
-  SpacesLayout,
-} from "./views/spaces/index.tsx";
 import { LegacyStreamRedirect, StreamView } from "./views/stream";
+
+// Space pages, and atcute's Space libraries with them, load when one is opened.
+type SpaceViews = typeof import("./views/spaces/index.tsx");
+const spaceView = <K extends keyof SpaceViews>(name: K) =>
+  lazy(() => import("./views/spaces/index.tsx").then((views) => ({ default: views[name] })));
+const SpacesLayout = spaceView("SpacesLayout");
+const SpaceRouteLayout = spaceView("SpaceRouteLayout");
+const SpaceRepoLayout = spaceView("SpaceRepoLayout");
+const SpaceCollectionLayout = spaceView("SpaceCollectionLayout");
+const SpaceRecordView = spaceView("SpaceRecordView");
+const SpaceBlobView = spaceView("SpaceBlobView");
+const LegacySpaceRedirect = spaceView("LegacySpaceRedirect");
 
 // iOS Safari zooms into fields under 16px when they're focused. There, maximum-scale only stops
 // that and pinch zoom still works, but other browsers would lose pinch zoom, so it's iOS only.

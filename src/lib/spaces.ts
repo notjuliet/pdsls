@@ -1,16 +1,41 @@
-import { encode } from "@atcute/cbor";
-import * as CID from "@atcute/cid";
+import { Client, ClientResponseError, ok, simpleFetchHandler } from "@atcute/client";
+import { P256PrivateKeyExportable } from "@atcute/crypto";
+import type { DidDocument } from "@atcute/identity";
+import type { DidDocumentResolver } from "@atcute/identity-resolver";
 import {
-  getPublicKeyFromDidController,
-  P256PrivateKeyExportable,
-  P256PublicKey,
-} from "@atcute/crypto";
-import { getPdsEndpoint, type DidDocument } from "@atcute/identity";
-import { fromBase64, toBase64Pad } from "@atcute/multibase";
+  type AtprotoDid,
+  type Did,
+  formatSpaceRef,
+  type GenericUri,
+  isSpaceRef,
+  type Nsid,
+  type RecordKey,
+  type SpaceRef,
+} from "@atcute/lexicons/syntax";
 import type { OAuthUserAgent } from "@atcute/oauth-browser-client";
+import { SpaceKemError, SpaceMacError, SpaceRepoVerificationError } from "@atcute/space";
+import {
+  credentialHeaders,
+  delegationTokenProviderFromClient,
+  XrpcSpaceCredentialResolver,
+} from "@atcute/space-client/credentials";
+import {
+  FailedSpaceCredentialResolutionError,
+  SpaceAccessDeniedError,
+  SpaceBlobCidMismatchError,
+  SpaceDelegationError,
+  SpaceDeletedError,
+  SpaceHostResolutionError,
+  SpaceRepoUnavailableError,
+  SpaceSuspendedError,
+  SpaceTokenRejectedError,
+} from "@atcute/space-client/errors";
+import { SpaceReader } from "@atcute/space-client/reader";
+import { formatMacRequest, MAC_REQUEST_HEADER, RECORD_MAC_PROFILE } from "@atcute/space/mac";
 
 import type { JSONType } from "../components/json";
-import { didDocCache, getPDS, resolveDidDoc } from "./api";
+import { didDocCache, didDocumentResolver, getPDS } from "./api";
+import { xrpcErrorMessage } from "./xrpc-error.js";
 
 export interface SpaceView {
   uri: string;
@@ -99,18 +124,12 @@ export interface GetSpaceRecordResult {
   uri: string;
   cid: string;
   value: JSONType;
-  /** Present on records fetched with a space credential, for verifySpaceRecord. */
-  mac?: SpaceMac;
-}
-
-interface SpaceMac {
-  /** The response header the MAC covers, e.g. `Atproto-Space-Record`. */
-  covered: string | null;
-  signatureInput: string | null;
-  signature: string | null;
-  /** The signature parameters the MAC was requested with. */
-  signatureParams: string;
-  keyShare: KeyShare;
+  /**
+   * Whether the record's MAC shows it came from the author's repo host, and its content matches
+   * its CID. A record that fails is still shown, with the reason in `verifyError`.
+   */
+  verified: boolean;
+  verifyError?: string;
 }
 
 export interface SpaceRecordWriteResult {
@@ -125,327 +144,191 @@ interface ParsedSpaceUri {
   skey: string;
 }
 
+const STAR_TYPE = "application/vnd.dasl.star";
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-const parseSpaceRecordWriteResult = (
-  data: unknown,
-  operation: "creation" | "update",
-): SpaceRecordWriteResult => {
-  if (!isObject(data) || typeof data.uri !== "string" || typeof data.cid !== "string") {
-    throw new Error(`The PDS returned an invalid Space record ${operation} response`);
-  }
-
-  return {
-    uri: data.uri,
-    cid: data.cid,
-    validationStatus: typeof data.validationStatus === "string" ? data.validationStatus : undefined,
-  };
+/**
+ * Parses a space reference, `at:space/{authority}/{type}/{skey}`. The form used earlier in the
+ * alpha, `at://{authority}/space/{type}/{skey}`, is read too, since older hosts still return it.
+ */
+export const parseSpaceUri = (uri: string): ParsedSpaceUri | undefined => {
+  const match =
+    /^at:space\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(uri) ??
+    /^at:\/\/([^/]+)\/space\/([^/]+)\/([^/]+)$/.exec(uri);
+  if (!match) return;
+  return { authority: match[1], type: match[2], skey: match[3] };
 };
 
-const getErrorMessage = (data: unknown, status: number) => {
-  if (isObject(data)) {
-    if (typeof data.message === "string" && data.message) return data.message;
-    if (typeof data.error === "string" && data.error) return data.error;
-  }
-  return `Spaces request failed with HTTP ${status}`;
-};
-
-class SpaceRequestError extends Error {
-  readonly code?: string;
-  readonly status: number;
-
-  constructor(data: unknown, status: number) {
-    super(getErrorMessage(data, status));
-    this.name = "SpaceRequestError";
-    this.status = status;
-    this.code = isObject(data) && typeof data.error === "string" ? data.error : undefined;
-  }
-}
-
-const readJson = async (response: Response): Promise<unknown> => {
-  try {
-    return await response.json();
-  } catch {
-    return undefined;
-  }
-};
-
-const oauthQuery = async (
-  auth: OAuthUserAgent,
-  method: string,
-  params: Record<string, string | number | boolean | undefined>,
-): Promise<unknown> => {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) search.set(key, String(value));
-  }
-
-  const suffix = search.size ? `?${search}` : "";
-  const response = await auth.handle(`/xrpc/${method}${suffix}`, {
-    headers: { accept: "application/json" },
-  });
-
-  const data = await readJson(response);
-
-  if (!response.ok) throw new SpaceRequestError(data, response.status);
-  return data;
-};
-
-const oauthProcedure = async (
-  auth: OAuthUserAgent,
-  method: string,
-  input: Record<string, unknown>,
-): Promise<unknown> => {
-  const response = await auth.handle(`/xrpc/${method}`, {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify(input),
-  });
-  const data = await readJson(response);
-
-  if (!response.ok) throw new SpaceRequestError(data, response.status);
-  return data;
-};
-
-interface SpaceCredentialSession {
-  credential: string;
-  expiresAt: number;
-  key: P256PrivateKeyExportable;
-}
-
-const spaceHostCache = new Map<string, Promise<string>>();
-const credentialSessions = new Map<string, SpaceCredentialSession>();
-const pendingCredentialSessions = new Map<string, Promise<SpaceCredentialSession>>();
-
-const requireSecureEndpoint = (endpoint: string, label: string): string => {
-  const url = new URL(endpoint);
-  const loopback =
-    url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
-    throw new Error(`${label} must use HTTPS`);
-  }
-  return endpoint;
-};
-
-const resolveSpaceHost = async (space: string): Promise<string> => {
+const toSpaceRef = (space: string): SpaceRef => {
   const parsed = parseSpaceUri(space);
-  if (!parsed) throw new Error("Invalid Space reference");
+  const ref =
+    parsed &&
+    formatSpaceRef(parsed.authority as Did, parsed.type as Nsid, parsed.skey as RecordKey);
+  if (!ref || !isSpaceRef(ref)) throw new Error("Invalid Space reference");
+  return ref;
+};
 
-  const existing = spaceHostCache.get(parsed.authority);
-  if (existing) return existing;
+// Errors, worded for the user.
 
-  const pending = (async () => {
-    const document = await resolveDidDoc(parsed.authority as `did:${string}:${string}`);
-    const endpoint = getPdsEndpoint(document);
-    if (!endpoint) throw new Error("The Space authority does not publish a PDS");
-    return requireSecureEndpoint(endpoint, "The Space host");
+const VERIFICATION_ERRORS = [SpaceMacError, SpaceRepoVerificationError, SpaceKemError];
+
+/** Whether a read failed because what came back couldn't be verified, rather than not coming. */
+const isVerificationError = (err: unknown) =>
+  VERIFICATION_ERRORS.some((type) => err instanceof type) ||
+  (err instanceof SpaceHostResolutionError &&
+    (err.reason === "no_kem_key" || err.reason === "invalid_kem_key"));
+
+const describeVerificationError = (err: unknown) => {
+  if (err instanceof SpaceHostResolutionError) {
+    return err.reason === "no_kem_key"
+      ? "The author's account doesn't publish a key to check Space data with"
+      : "The author's account publishes an invalid key to check Space data with";
+  }
+  return err instanceof Error ? err.message : String(err);
+};
+
+/** The reason for a failure that came with one, e.g. what a network error said. */
+const withCause = (message: string, err: Error) => {
+  const cause = err.cause === undefined ? undefined : readableError(err.cause);
+  return cause instanceof Error && cause.message ? `${message}: ${cause.message}` : message;
+};
+
+const readableError = (err: unknown): unknown => {
+  const message = (() => {
+    if (err instanceof ClientResponseError) {
+      return xrpcErrorMessage({
+        status: err.status,
+        headers: err.headers,
+        data: { error: err.error, message: err.description },
+      });
+    }
+    if (err instanceof SpaceDeletedError) return "This Space has been deleted";
+    if (err instanceof SpaceAccessDeniedError) {
+      return err.reason === "app_not_authorized"
+        ? "This Space only lets approved apps in"
+        : // Authorities may say a space doesn't exist to accounts they don't let in, so as not
+          // to reveal it.
+          "This Space doesn't exist, or you don't have access to it";
+    }
+    if (err instanceof SpaceSuspendedError) {
+      return {
+        takendown: "This Space's owner has been taken down",
+        deactivated: "This Space's owner has deactivated their account",
+        suspended: "This Space's owner has been suspended",
+      }[err.reason];
+    }
+    if (err instanceof SpaceTokenRejectedError) {
+      return err.tokenType === "delegation"
+        ? "The Space host didn't accept your PDS's delegation token"
+        : "This Space only lets attested apps in";
+    }
+    if (err instanceof SpaceDelegationError) {
+      return withCause("Your PDS couldn't vouch for you to this Space", err);
+    }
+    if (err instanceof FailedSpaceCredentialResolutionError) {
+      return withCause("Couldn't get access to this Space", err);
+    }
+    if (err instanceof SpaceHostResolutionError) {
+      return err.reason === "no_pds"
+        ? "The account doesn't publish a PDS"
+        : err.reason === "invalid_pds"
+          ? "The account publishes an invalid PDS address"
+          : describeVerificationError(err);
+    }
+    if (err instanceof SpaceRepoUnavailableError) {
+      return {
+        not_found: "This account has no repo on its PDS",
+        space_not_found: "This account's PDS doesn't know this Space",
+        takendown: "This account has been taken down",
+        deactivated: "This account is deactivated",
+        suspended: "This account is suspended",
+      }[err.reason];
+    }
+    if (err instanceof SpaceBlobCidMismatchError) return "The blob doesn't match its CID";
+    if (VERIFICATION_ERRORS.some((type) => err instanceof type)) {
+      return `Couldn't verify what the host sent: ${(err as Error).message}`;
+    }
   })();
+  return message ? new Error(message, { cause: err }) : err;
+};
 
-  spaceHostCache.set(parsed.authority, pending);
+/** Runs a request, rethrowing what fails as an error worded for the user. */
+const call = async <T>(run: () => Promise<T>): Promise<T> => {
   try {
-    return await pending;
+    return await run();
   } catch (err) {
-    spaceHostCache.delete(parsed.authority);
-    throw err;
+    throw readableError(err);
   }
 };
 
-const resolveRepoHost = async (repo: string): Promise<string> =>
-  requireSecureEndpoint(await getPDS(repo), "The repo host");
-
-const getJwtExpiry = (jwt: string): number | undefined => {
-  try {
-    const encoded = jwt.split(".")[1];
-    if (!encoded) return;
-    const padded = encoded
-      .replace(/-/g, "+")
-      .replace(/_/g, "/")
-      .padEnd(Math.ceil(encoded.length / 4) * 4, "=");
-    const payload: unknown = JSON.parse(atob(padded));
-    if (isObject(payload) && typeof payload.exp === "number") return payload.exp * 1000;
-  } catch {
-    return;
-  }
-};
+// Credentials and readers.
 
 /**
- * Builds HTTP Message Signature headers (RFC 9421) for a request carrying a Space
- * credential, covering the credential and its audience DID.
+ * DID documents for atcute's Space reader and credential resolver, from the same cache as the
+ * rest of the app. They ask with `noCache` when a key may have been rotated.
  */
-const spaceSignatureHeaders = async (
-  key: P256PrivateKeyExportable,
-  credential: string,
-  audience: string,
-): Promise<Record<string, string>> => {
-  const authorization = `Atproto-Space-Credential ${credential}`;
-  const signatureInput =
-    '("authorization" "atproto-space-audience");tag="atproto-space-credential"';
-  const lines = [
-    `"authorization": ${authorization}`,
-    `"atproto-space-audience": ${audience.trim()}`,
-    `"@signature-params": ${signatureInput}`,
-  ];
-
-  const signature = await key.sign(new TextEncoder().encode(lines.join("\n")));
-  return {
-    authorization,
-    "atproto-space-audience": audience,
-    "signature-input": `atproto-space-credential=${signatureInput}`,
-    signature: `atproto-space-credential=:${toBase64Pad(signature)}:`,
-  };
+const pendingDocuments = new Map<string, Promise<DidDocument>>();
+const spaceDidResolver: DidDocumentResolver = {
+  resolve: (did, options) => {
+    if (!options?.noCache && didDocCache[did]) return Promise.resolve(didDocCache[did]);
+    let pending = options?.noCache ? undefined : pendingDocuments.get(did);
+    if (!pending) {
+      pending = didDocumentResolver().resolve(did as AtprotoDid, options);
+      pendingDocuments.set(did, pending);
+      void pending
+        .then((document) => (didDocCache[did] = document))
+        .catch(() => {})
+        .finally(() => {
+          if (pendingDocuments.get(did) === pending) pendingDocuments.delete(did);
+        });
+    }
+    return pending;
+  },
 };
 
-const acquireSpaceCredential = async (
-  auth: OAuthUserAgent,
-  space: string,
-): Promise<SpaceCredentialSession> => {
-  const [host, key] = await Promise.all([
-    resolveSpaceHost(space),
-    P256PrivateKeyExportable.createKeypair(),
-  ]);
+/** Each account's Space credentials, which are kept until they're due for renewal. */
+const accounts = new Map<
+  string,
+  { auth: OAuthUserAgent; credentials: XrpcSpaceCredentialResolver }
+>();
 
-  const delegation = await oauthQuery(auth, "com.atproto.space.getDelegationToken", { space });
-  if (!isObject(delegation) || typeof delegation.token !== "string") {
-    throw new Error("The PDS returned an invalid Space delegation token");
+const credentialsFor = (auth: OAuthUserAgent) => {
+  let account = accounts.get(auth.sub);
+  if (account?.auth !== auth) {
+    account = {
+      auth,
+      credentials: new XrpcSpaceCredentialResolver({
+        didResolver: spaceDidResolver,
+        delegationTokenProvider: delegationTokenProviderFromClient(new Client({ handler: auth })),
+      }),
+    };
+    accounts.set(auth.sub, account);
   }
-
-  const exchangeUrl = new URL("/xrpc/com.atproto.space.authorizeSpaceSync", host);
-  const response = await fetch(exchangeUrl, {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      space,
-      credentialKey: await key.exportPublicKey("did"),
-      delegationToken: delegation.token,
-    }),
-  });
-  const data = await readJson(response);
-  if (!response.ok) {
-    const message = getErrorMessage(data, response.status);
-    if (isObject(data) && data.error === "AppNotAuthorized") {
-      throw new Error(`${message}. This Space requires an approved application.`);
-    }
-    // Authorities may answer SpaceNotFound or the generic NotAuthorized for accounts they
-    // don't authorize, so as not to reveal the space.
-    if (
-      isObject(data) &&
-      (data.error === "SpaceNotFound" ||
-        data.error === "AccountNotAuthorized" ||
-        data.error === "NotAuthorized")
-    ) {
-      throw new Error("This Space doesn't exist, or you don't have access to it");
-    }
-    if (isObject(data) && data.error === "SpaceDeleted") {
-      throw new Error("This Space has been deleted");
-    }
-    if (isObject(data) && data.error === "InvalidDelegationToken") {
-      throw new Error(`${message}. The Space host didn't accept your PDS's delegation token.`);
-    }
-    if (isObject(data) && data.error === "InvalidClientAttestation") {
-      throw new Error(`${message}. This Space requires an attested application.`);
-    }
-    if (isObject(data) && data.error === "RepoTakendown") {
-      throw new Error("This Space's owner has been taken down");
-    }
-    if (isObject(data) && data.error === "RepoDeactivated") {
-      throw new Error("This Space's owner has deactivated their account");
-    }
-    throw new Error(message);
-  }
-  if (!isObject(data) || typeof data.credential !== "string") {
-    throw new Error("The Space authority returned an invalid credential");
-  }
-
-  return {
-    credential: data.credential,
-    expiresAt: getJwtExpiry(data.credential) ?? Date.now() + 60 * 60 * 1000,
-    key,
-  };
-};
-
-const getSpaceCredential = async (
-  auth: OAuthUserAgent,
-  space: string,
-): Promise<SpaceCredentialSession> => {
-  const key = `${auth.sub}\n${space}`;
-  const existing = credentialSessions.get(key);
-  if (existing && existing.expiresAt > Date.now() + 30_000) return existing;
-  credentialSessions.delete(key);
-
-  const pending = pendingCredentialSessions.get(key);
-  if (pending) return pending;
-
-  const request = acquireSpaceCredential(auth, space);
-  pendingCredentialSessions.set(key, request);
-  try {
-    const session = await request;
-    if (pendingCredentialSessions.get(key) === request) {
-      credentialSessions.set(key, session);
-    }
-    return session;
-  } finally {
-    if (pendingCredentialSessions.get(key) === request) {
-      pendingCredentialSessions.delete(key);
-    }
-  }
+  return account.credentials;
 };
 
 export const clearSpaceCredentials = (did: string) => {
-  const prefix = `${did}\n`;
-  for (const key of credentialSessions.keys()) {
-    if (key.startsWith(prefix)) credentialSessions.delete(key);
-  }
-  for (const key of pendingCredentialSessions.keys()) {
-    if (key.startsWith(prefix)) pendingCredentialSessions.delete(key);
-  }
+  accounts.delete(did);
 };
 
-const clearCredentialsForSpace = (space: string) => {
-  const suffix = `\n${space}`;
-  for (const key of credentialSessions.keys()) {
-    if (key.endsWith(suffix)) credentialSessions.delete(key);
-  }
-  for (const key of pendingCredentialSessions.keys()) {
-    if (key.endsWith(suffix)) pendingCredentialSessions.delete(key);
-  }
+/** Drops credentials for a space whose policy or members changed, as they may no longer apply. */
+const evictSpace = (space: SpaceRef) => {
+  for (const { credentials } of accounts.values()) credentials.evict(space);
 };
 
-const credentialRequest = async (
-  auth: OAuthUserAgent,
-  space: string,
-  audience: string,
-  service: string,
-  method: string,
-  params: Record<string, string | number | boolean | undefined>,
-  headers?: Record<string, string>,
-): Promise<{ data: unknown; headers: Headers }> => {
-  const session = await getSpaceCredential(auth, space);
-  const url = new URL(`/xrpc/${method}`, service);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) url.searchParams.set(key, String(value));
-  }
-
-  const response = await fetch(url, {
-    headers: {
-      ...(await spaceSignatureHeaders(session.key, session.credential, audience)),
-      ...headers,
-      accept: "application/json",
-    },
+const readerFor = (auth: OAuthUserAgent, space: string, fetch?: typeof globalThis.fetch) =>
+  new SpaceReader({
+    space: toSpaceRef(space),
+    credentialResolver: credentialsFor(auth),
+    didResolver: spaceDidResolver,
+    fetch,
   });
-  const data = await readJson(response);
-  if (!response.ok) throw new SpaceRequestError(data, response.status);
-  return { data, headers: response.headers };
-};
 
-const credentialQuery = async (...args: Parameters<typeof credentialRequest>): Promise<unknown> =>
-  (await credentialRequest(...args)).data;
+const pdsClient = (auth: OAuthUserAgent) => new Client({ handler: auth });
+
+// Policies.
 
 const POLICY_TYPES = {
   personal: "com.atproto.personalspace.policy",
@@ -502,7 +385,7 @@ const encodeSpacePolicy = (policy: NewSpacePolicy) => {
         publicRead: policy.publicRead,
         publicWrite: policy.publicWrite,
         // Omitted rather than empty: an unset list lets any app read.
-        ...(policy.allowedApps ? { allowedApps: policy.allowedApps } : {}),
+        ...(policy.allowedApps ? { allowedApps: policy.allowedApps as GenericUri[] } : {}),
         publishPolicy: policy.publishPolicy,
         publishMembers: policy.publishMembers,
       };
@@ -523,225 +406,199 @@ const assertSpaceAuthority = (auth: OAuthUserAgent, space: string, action: strin
   }
 };
 
-export const createSpace = async (
+// Managing spaces, on the account's own PDS.
+
+export const createSpace = (
   auth: OAuthUserAgent,
   options: CreateSpaceOptions,
-): Promise<CreateSpaceResult> => {
-  const data = await oauthProcedure(auth, "com.atproto.space.createSpace", {
-    spaceType: options.type,
-    skey: options.skey,
-    policy: encodeSpacePolicy(options.policy),
+): Promise<CreateSpaceResult> =>
+  call(async () => {
+    const data = await ok(
+      pdsClient(auth).post("com.atproto.space.createSpace", {
+        input: {
+          spaceType: options.type as Nsid,
+          skey: options.skey as RecordKey | undefined,
+          policy: encodeSpacePolicy(options.policy),
+        },
+      }),
+    );
+    if (!parseSpaceUri(data.space)) {
+      throw new Error("The PDS returned an invalid Space creation response");
+    }
+    evictSpace(toSpaceRef(data.space));
+    return { uri: data.space };
   });
 
-  if (!isObject(data) || typeof data.space !== "string" || !parseSpaceUri(data.space)) {
-    throw new Error("The PDS returned an invalid Space creation response");
-  }
-
-  clearCredentialsForSpace(data.space);
-  return { uri: data.space };
-};
-
 /** Replaces the space's policy as a whole; a different kind discards the old one's member list. */
-export const updateSpace = async (
+export const updateSpace = (
   auth: OAuthUserAgent,
   space: string,
   policy: NewSpacePolicy,
-): Promise<void> => {
-  assertSpaceAuthority(auth, space, "configure");
-
-  await oauthProcedure(auth, "com.atproto.space.updateSpace", {
-    space,
-    policy: encodeSpacePolicy(policy),
+): Promise<void> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "configure");
+    const ref = toSpaceRef(space);
+    await ok(
+      pdsClient(auth).post("com.atproto.space.updateSpace", {
+        input: { space: ref, policy: encodeSpacePolicy(policy) },
+        as: null,
+      }),
+    );
+    evictSpace(ref);
   });
-  clearCredentialsForSpace(space);
-};
 
-export const deleteSpace = async (auth: OAuthUserAgent, space: string): Promise<void> => {
-  assertSpaceAuthority(auth, space, "delete");
+export const deleteSpace = (auth: OAuthUserAgent, space: string): Promise<void> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "delete");
+    const ref = toSpaceRef(space);
+    await ok(
+      pdsClient(auth).post("com.atproto.space.deleteSpace", { input: { space: ref }, as: null }),
+    );
+    evictSpace(ref);
+  });
 
-  await oauthProcedure(auth, "com.atproto.space.deleteSpace", { space });
-  clearCredentialsForSpace(space);
-};
-
-export const putSpaceMember = async (
+export const putSpaceMember = (
   auth: OAuthUserAgent,
   space: string,
   member: SpaceMember,
-): Promise<void> => {
-  assertSpaceAuthority(auth, space, "manage members of");
-  await oauthProcedure(auth, "com.atproto.memberspace.putMembers", {
-    space,
-    members: [{ did: member.did, read: member.read, write: member.write }],
+): Promise<void> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "manage members of");
+    const ref = toSpaceRef(space);
+    await ok(
+      pdsClient(auth).post("com.atproto.memberspace.putMembers", {
+        input: {
+          space: ref,
+          members: [{ did: member.did as Did, read: member.read, write: member.write }],
+        },
+        as: null,
+      }),
+    );
+    evictSpace(ref);
   });
-  clearCredentialsForSpace(space);
-};
 
-export const removeSpaceMember = async (
+export const removeSpaceMember = (
   auth: OAuthUserAgent,
   space: string,
   did: string,
-): Promise<void> => {
-  assertSpaceAuthority(auth, space, "remove members from");
-  await oauthProcedure(auth, "com.atproto.memberspace.removeMembers", { space, dids: [did] });
-  clearCredentialsForSpace(space);
-};
+): Promise<void> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "remove members from");
+    const ref = toSpaceRef(space);
+    await ok(
+      pdsClient(auth).post("com.atproto.memberspace.removeMembers", {
+        input: { space: ref, dids: [did as Did] },
+        as: null,
+      }),
+    );
+    evictSpace(ref);
+  });
 
 /**
  * A space's policy. Only its owner can ask for it directly; anyone else sees it only if the owner
  * publishes it, as a `com.atproto.space.policy` record in their own repo in the space.
  */
-export const getSpaceInfo = async (
-  auth: OAuthUserAgent,
-  space: string,
-): Promise<SpaceInfo | undefined> => {
-  const parsed = parseSpaceUri(space);
-  if (!parsed) throw new Error("Invalid Space reference");
+export const getSpaceInfo = (auth: OAuthUserAgent, space: string): Promise<SpaceInfo | undefined> =>
+  call(async () => {
+    const ref = toSpaceRef(space);
+    const authority = parseSpaceUri(ref)!.authority;
 
-  let policy: unknown;
-  try {
-    if (parsed.authority === auth.sub) {
-      const data = await oauthQuery(auth, "com.atproto.space.getSpace", { space });
-      if (!isObject(data) || data.space !== space) {
-        throw new Error("The Space authority returned an invalid Space response");
+    let policy: unknown;
+    try {
+      if (authority === auth.sub) {
+        const data = await ok(
+          pdsClient(auth).get("com.atproto.space.getSpace", { params: { space: ref } }),
+        );
+        if (toSpaceRef(data.space) !== ref) {
+          throw new Error("The Space authority returned an invalid Space response");
+        }
+        policy = data.policy;
+      } else {
+        const record = await readSpaceRecord(
+          auth,
+          ref,
+          authority,
+          "com.atproto.space.policy",
+          "self",
+        );
+        if (!record) return undefined;
+        policy = isObject(record.value) ? record.value.policy : undefined;
       }
-      policy = data.policy;
-    } else {
-      const record = await getSpaceRecord(
-        auth,
-        space,
-        parsed.authority,
-        "com.atproto.space.policy",
-        "self",
-      );
-      policy = isObject(record.value) ? record.value.policy : undefined;
+    } catch (err) {
+      const unpublished =
+        (err instanceof ClientResponseError &&
+          (err.status === 404 ||
+            err.error === "SpaceNotFound" ||
+            err.error === "XRPCNotSupported" ||
+            err.error === "MethodNotImplemented")) ||
+        (err instanceof SpaceRepoUnavailableError &&
+          (err.reason === "not_found" || err.reason === "space_not_found"));
+      if (unpublished) return undefined;
+      throw err;
     }
-  } catch (err) {
-    if (
-      err instanceof SpaceRequestError &&
-      (err.status === 404 ||
-        err.code === "SpaceNotFound" ||
-        err.code === "RecordNotFound" ||
-        err.code === "XRPCNotSupported" ||
-        err.code === "MethodNotImplemented")
-    ) {
-      return undefined;
-    }
-    throw err;
-  }
 
-  return { uri: space, policy: parseSpacePolicy(policy) };
-};
-
-export const listSpaceMembers = async (
-  auth: OAuthUserAgent,
-  space: string,
-  options: { cursor?: string; limit?: number } = {},
-): Promise<ListSpaceMembersResult> => {
-  const limit = options.limit ?? 100;
-  const data = await oauthQuery(auth, "com.atproto.memberspace.listMembers", {
-    space,
-    cursor: options.cursor,
-    limit,
+    return { uri: space, policy: parseSpacePolicy(policy) };
   });
 
-  if (!isObject(data) || !Array.isArray(data.members)) {
-    throw new Error("The PDS returned an invalid member list");
-  }
-
-  return {
-    // The alpha server can return the final member as a cursor even when the
-    // page is already exhausted.
-    cursor:
-      data.members.length >= limit && typeof data.cursor === "string" ? data.cursor : undefined,
-    members: data.members.flatMap((member): SpaceMember[] => {
-      if (
-        !isObject(member) ||
-        typeof member.did !== "string" ||
-        typeof member.read !== "boolean" ||
-        typeof member.write !== "boolean"
-      ) {
-        throw new Error("The PDS returned invalid member access");
-      }
-      return [{ did: member.did, read: member.read, write: member.write }];
-    }),
-  };
-};
-
-/**
- * Parses a space reference, `at:space/{authority}/{type}/{skey}`. The form used earlier in the
- * alpha, `at://{authority}/space/{type}/{skey}`, is read too, since older hosts still return it.
- */
-export const parseSpaceUri = (uri: string): ParsedSpaceUri | undefined => {
-  const match =
-    /^at:space\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(uri) ??
-    /^at:\/\/([^/]+)\/space\/([^/]+)\/([^/]+)$/.exec(uri);
-  if (!match) return;
-  return { authority: match[1], type: match[2], skey: match[3] };
-};
-
-export const listSpaces = async (
-  auth: OAuthUserAgent,
-  options: { cursor?: string; limit?: number } = {},
-): Promise<ListSpacesResult> => {
-  const data = await oauthQuery(auth, "com.atproto.space.listSpaces", {
-    cursor: options.cursor,
-    limit: options.limit ?? 100,
-  });
-
-  if (!isObject(data) || !Array.isArray(data.spaces)) {
-    throw new Error("The PDS returned an invalid Spaces response");
-  }
-
-  return {
-    cursor: typeof data.cursor === "string" ? data.cursor : undefined,
-    spaces: data.spaces.flatMap((entry): SpaceView[] =>
-      isObject(entry) && typeof entry.space === "string" ? [{ uri: entry.space }] : [],
-    ),
-  };
-};
-
-export const listSpaceRepos = async (
+export const listSpaceMembers = (
   auth: OAuthUserAgent,
   space: string,
   options: { cursor?: string; limit?: number } = {},
-): Promise<ListSpaceReposResult> => {
-  const limit = options.limit ?? 1000;
-  const parsed = parseSpaceUri(space);
-  if (!parsed) throw new Error("Invalid Space reference");
+): Promise<ListSpaceMembersResult> =>
+  call(async () => {
+    const limit = options.limit ?? 100;
+    const data = await ok(
+      pdsClient(auth).get("com.atproto.memberspace.listMembers", {
+        params: { space: toSpaceRef(space), cursor: options.cursor, limit },
+      }),
+    );
+    return {
+      // The alpha server can return the final member as a cursor even when the
+      // page is already exhausted.
+      cursor: data.members.length >= limit ? data.cursor : undefined,
+      members: data.members.map((member) => ({
+        did: member.did,
+        read: member.read,
+        write: member.write,
+      })),
+    };
+  });
 
-  const host = await resolveSpaceHost(space);
-  const data = await credentialQuery(
-    auth,
-    space,
-    parsed.authority,
-    host,
-    "com.atproto.space.listWriters",
-    {
-      space,
-      cursor: options.cursor,
-      limit,
-    },
-  );
+export const listSpaces = (
+  auth: OAuthUserAgent,
+  options: { cursor?: string; limit?: number } = {},
+): Promise<ListSpacesResult> =>
+  call(async () => {
+    const data = await ok(
+      pdsClient(auth).get("com.atproto.space.listSpaces", {
+        params: { cursor: options.cursor, limit: options.limit ?? 100 },
+      }),
+    );
+    return { cursor: data.cursor, spaces: data.spaces.map((entry) => ({ uri: entry.space })) };
+  });
 
-  if (!isObject(data) || !Array.isArray(data.repos)) {
-    throw new Error("The Space authority returned an invalid writer list");
-  }
+// Reading a space, from its authority and its writers' hosts, with a space credential.
 
-  return {
-    // Unlike the other list endpoints, the space host always returns the last
-    // writer's spaceRev as the cursor, so a short page is what signals the end.
-    cursor: data.repos.length >= limit && typeof data.cursor === "string" ? data.cursor : undefined,
-    // Entries without a repoRev are repos removed from the writer set, which are left out.
-    repos: data.repos.flatMap((entry): SpaceRepo[] => {
-      if (!isObject(entry) || typeof entry.repo !== "string" || typeof entry.repoRev !== "string") {
-        return [];
-      }
-      return [{ did: entry.repo, rev: entry.repoRev }];
-    }),
-  };
-};
+export const listSpaceRepos = (
+  auth: OAuthUserAgent,
+  space: string,
+  options: { cursor?: string; limit?: number } = {},
+): Promise<ListSpaceReposResult> =>
+  call(async () => {
+    const limit = options.limit ?? 1000;
+    const data = await readerFor(auth, space).listWriters({ cursor: options.cursor, limit });
+    return {
+      // Unlike the other list endpoints, the space host always returns the last
+      // writer's spaceRev as the cursor, so a short page is what signals the end.
+      cursor: data.repos.length >= limit ? data.cursor : undefined,
+      // Repos removed from the writer set are left out.
+      repos: data.repos.flatMap((entry): SpaceRepo[] =>
+        entry.type === "repo_write" ? [{ did: entry.repo, rev: entry.repoRev }] : [],
+      ),
+    };
+  });
 
-export const listSpaceRecords = async (
+export const listSpaceRecords = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
@@ -751,390 +608,185 @@ export const listSpaceRecords = async (
     excludeValues?: boolean;
     limit?: number;
   } = {},
-): Promise<ListSpaceRecordsResult> => {
-  const pds = await resolveRepoHost(repo);
-  const data = await credentialQuery(auth, space, repo, pds, "com.atproto.space.listRecords", {
-    space,
-    repo,
-    collection: options.collection,
-    cursor: options.cursor,
-    excludeValues: options.excludeValues,
-    limit: options.limit ?? 1000,
+): Promise<ListSpaceRecordsResult> =>
+  call(async () => {
+    const data = await readerFor(auth, space).listRecords<JSONType>(repo as Did, {
+      collection: options.collection as Nsid | undefined,
+      cursor: options.cursor,
+      excludeValues: options.excludeValues,
+      limit: options.limit ?? 1000,
+    });
+    return { cursor: data.cursor, records: data.records };
   });
 
-  if (!isObject(data) || !Array.isArray(data.records)) {
-    throw new Error("The PDS returned an invalid Space records response");
-  }
-
-  return {
-    cursor: typeof data.cursor === "string" ? data.cursor : undefined,
-    records: data.records.filter(
-      (record): record is SpaceRecord =>
-        isObject(record) &&
-        typeof record.collection === "string" &&
-        typeof record.rkey === "string" &&
-        typeof record.cid === "string",
-    ),
-  };
-};
-
-export const listSpaceBlobs = async (
+export const listSpaceBlobs = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
   options: { cursor?: string; limit?: number } = {},
-): Promise<ListSpaceBlobsResult> => {
-  const pds = await resolveRepoHost(repo);
-  const data = await credentialQuery(auth, space, repo, pds, "com.atproto.space.listBlobs", {
-    space,
-    repo,
-    cursor: options.cursor,
-    limit: options.limit ?? 1000,
-  });
+): Promise<ListSpaceBlobsResult> =>
+  call(() =>
+    readerFor(auth, space).listBlobs(repo as Did, {
+      cursor: options.cursor,
+      limit: options.limit ?? 1000,
+    }),
+  );
 
-  if (!isObject(data) || !Array.isArray(data.cids)) {
-    throw new Error("The PDS returned an invalid Space blobs response");
-  }
-
-  return {
-    cursor: typeof data.cursor === "string" ? data.cursor : undefined,
-    cids: data.cids.filter((cid): cid is string => typeof cid === "string"),
-  };
-};
-
-export const getSpaceRecord = async (
+/** The record as its host sent it, for one whose MAC or CID didn't check out. */
+const fetchUnverifiedRecord = async (
   auth: OAuthUserAgent,
-  space: string,
-  repo: string,
-  collection: string,
-  rkey: string,
-): Promise<GetSpaceRecordResult> => {
-  const [pds, keyShare] = await Promise.all([resolveRepoHost(repo), createKeyShare()]);
-  const signatureParams = macParams(RECORD_MAC_PROFILE, keyShare.did);
-  const { data, headers } = await credentialRequest(
-    auth,
-    space,
-    repo,
-    pds,
-    "com.atproto.space.getRecord",
-    { space, repo, collection, rkey },
-    { "accept-signature": `mac=${signatureParams}` },
-  );
-
-  if (
-    !isObject(data) ||
-    typeof data.uri !== "string" ||
-    typeof data.cid !== "string" ||
-    data.value === undefined
-  ) {
-    throw new Error("The PDS returned an invalid Space record response");
-  }
-
-  return {
-    uri: data.uri,
-    cid: data.cid,
-    value: data.value as JSONType,
-    mac: {
-      covered: headers.get(RECORD_MAC_PROFILE),
-      signatureInput: headers.get("signature-input"),
-      signature: headers.get("signature"),
-      signatureParams,
-      keyShare,
-    },
-  };
-};
-
-// Space records and commits read with a credential are authenticated by a MAC: an HTTP message signature
-// (RFC 9421) using hmac-sha256, requested with Accept-Signature. Its key is a secret shared
-// between us and the author's repo host, exported from HPKE (RFC 9180) in base mode with
-// DHKEM(P-256, HKDF-SHA256): an ephemeral key of ours against the author's #atproto_kem key.
-
-const RECORD_MAC_PROFILE = "atproto-space-record";
-/** Covers a repo's commit, on getRepo, getLatestCommit and listRepoOps. */
-const COMMIT_MAC_PROFILE = "atproto-space-commit";
-
-/** The parameters of the MAC we ask for, which the host signs under as given. */
-const macParams = (profile: string, keyShare: string) =>
-  `("${profile}";sf);keyid="${keyShare}";tag="${profile}"`;
-
-interface KeyShare {
-  did: string;
-  privateKey: CryptoKey;
-  /** Uncompressed point (0x04 || x || y). */
-  publicKey: Uint8Array<ArrayBuffer>;
-}
-
-interface KemKey {
-  multibase: string;
-  key: CryptoKey;
-  /** Uncompressed point (0x04 || x || y). */
-  publicKey: Uint8Array<ArrayBuffer>;
-}
-
-const utf8 = (value: string) => new TextEncoder().encode(value);
-
-const uint16be = (value: number) => new Uint8Array([value >> 8, value & 0xff]);
-
-const concatBytes = (parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
-  const result = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    result.set(part, offset);
-    offset += part.length;
-  }
-  return result;
-};
-
-// HPKE labels every HKDF input with a version and the IDs of the algorithms in use: 0x0010 is
-// DHKEM(P-256, HKDF-SHA256), 0x0001 is HKDF-SHA256, and 0xffff is the export-only AEAD.
-const HPKE_VERSION = utf8("HPKE-v1");
-const KEM_ID = concatBytes([utf8("KEM"), uint16be(0x0010)]);
-const SUITE_ID = concatBytes([utf8("HPKE"), uint16be(0x0010), uint16be(0x0001), uint16be(0xffff)]);
-const HPKE_INFO = utf8("atproto-mac");
-const EMPTY = new Uint8Array(0);
-const HASH_LENGTH = 32;
-
-const hmacSha256 = async (key: Uint8Array, data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
-  const imported = await crypto.subtle.importKey(
-    "raw",
-    // HMAC pads its key with zeros, so this stands in for an empty one, which can't be imported.
-    key.length ? new Uint8Array(key) : new Uint8Array(HASH_LENGTH),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  return new Uint8Array(await crypto.subtle.sign("HMAC", imported, new Uint8Array(data)));
-};
-
-const labeledExtract = (id: Uint8Array, salt: Uint8Array, label: string, ikm: Uint8Array) =>
-  hmacSha256(salt, concatBytes([HPKE_VERSION, id, utf8(label), ikm]));
-
-/** Always expands to one hash's length, which a single HKDF block covers. */
-const labeledExpand = (id: Uint8Array, prk: Uint8Array, label: string, info: Uint8Array) =>
-  hmacSha256(
-    prk,
-    concatBytes([uint16be(HASH_LENGTH), HPKE_VERSION, id, utf8(label), info, new Uint8Array([1])]),
-  );
-
-/** A fresh ephemeral key for each request, never reused. */
-const createKeyShare = async (): Promise<KeyShare> => {
-  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, [
-    "deriveBits",
-  ]);
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const did = await (await P256PublicKey.importRaw(publicKey)).exportPublicKey("did");
-  return { did, privateKey: pair.privateKey, publicKey };
-};
-
-const getKemKey = async (repo: string, document: DidDocument): Promise<KemKey> => {
-  const method = document.verificationMethod?.find(
-    (method) => method.id === `${repo}#atproto_kem` || method.id === "#atproto_kem",
-  );
-  if (!method || !("publicKeyMultibase" in method) || !method.publicKeyMultibase) {
-    throw new Error("The author's DID document has no #atproto_kem key");
-  }
-  const found = getPublicKeyFromDidController({
-    type: method.type,
-    publicKeyMultibase: method.publicKeyMultibase,
-  });
-  if (found.type !== "p256") throw new Error("The author's #atproto_kem key is not a P-256 key");
-
-  // Going through JWK decompresses the point, which the derivation needs.
-  const jwk = await (await P256PublicKey.importRaw(found.publicKeyBytes)).exportPublicKey("jwk");
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    [],
-  );
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-  return { multibase: method.publicKeyMultibase, key, publicKey };
-};
-
-const resolveKemKey = async (repo: string, refresh: boolean): Promise<KemKey> => {
-  let document = refresh ? undefined : didDocCache[repo];
-  if (!document) {
-    document = await resolveDidDoc(repo as `did:${string}:${string}`);
-    didDocCache[repo] = document;
-  }
-  return getKemKey(repo, document);
-};
-
-/** HPKE's SetupBaseS followed by an export with an empty exporter context. */
-const deriveSharedSecret = async (keyShare: KeyShare, kemKey: KemKey) => {
-  const dh = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: "ECDH", public: kemKey.key }, keyShare.privateKey, 256),
-  );
-
-  // The KEM's secret, from the ECDH result and both public keys.
-  const eaePrk = await labeledExtract(KEM_ID, EMPTY, "eae_prk", dh);
-  const kemSecret = await labeledExpand(
-    KEM_ID,
-    eaePrk,
-    "shared_secret",
-    concatBytes([keyShare.publicKey, kemKey.publicKey]),
-  );
-
-  // The key schedule, in base mode with no pre-shared key.
-  const pskIdHash = await labeledExtract(SUITE_ID, EMPTY, "psk_id_hash", EMPTY);
-  const infoHash = await labeledExtract(SUITE_ID, EMPTY, "info_hash", HPKE_INFO);
-  const context = concatBytes([new Uint8Array([0]), pskIdHash, infoHash]);
-  const secret = await labeledExtract(SUITE_ID, kemSecret, "secret", EMPTY);
-  const exporterSecret = await labeledExpand(SUITE_ID, secret, "exp", context);
-
-  return labeledExpand(SUITE_ID, exporterSecret, "sec", EMPTY);
-};
-
-/** Splits a structured field dictionary into its members, keeping each value as written. */
-const parseDictionaryMembers = (field: string): Map<string, string> => {
-  const members = new Map<string, string>();
-  let start = 0;
-  let quoted = false;
-  for (let index = 0; index <= field.length; index++) {
-    const char = field[index];
-    if (quoted && char === "\\") index++;
-    else if (char === '"') quoted = !quoted;
-    else if (index === field.length || (char === "," && !quoted)) {
-      const member = field.slice(start, index).trim();
-      const separator = member.indexOf("=");
-      if (separator <= 0) throw new Error("The PDS returned a malformed MAC");
-      members.set(member.slice(0, separator), member.slice(separator + 1));
-      start = index + 1;
-    }
-  }
-  if (quoted) throw new Error("The PDS returned a malformed MAC");
-  return members;
-};
-
-/** The fields of the header a MAC covers, as written. */
-const macFields = (mac: SpaceMac) => {
-  if (!mac.covered || !mac.signatureInput || !mac.signature) {
-    throw new Error("The PDS did not return a MAC");
-  }
-  return parseDictionaryMembers(mac.covered);
-};
-
-/** Whether the signature made under the parameters we asked for covers the header. */
-const verifyMac = async (
-  profile: string,
-  mac: SpaceMac,
-  fields: Map<string, string>,
-  kemKey: KemKey,
+  space: SpaceRef,
+  repo: Did,
+  collection: Nsid,
+  rkey: RecordKey,
 ) => {
-  // Labels carry no meaning, so the MAC is the signature made under our parameters.
-  const label = [...parseDictionaryMembers(mac.signatureInput ?? "")].find(
-    ([, params]) => params === mac.signatureParams,
-  )?.[0];
-  const signature = /^:([A-Za-z0-9+/]*)=*:$/.exec(
-    (label && parseDictionaryMembers(mac.signature ?? "").get(label)) ?? "",
+  // Hosts only send a record with a MAC. This one won't be checked, so a throwaway key asks for it.
+  const [credential, pds, keyShare] = await Promise.all([
+    credentialsFor(auth).resolve(space),
+    getPDS(repo),
+    P256PrivateKeyExportable.createKeypair().then((key) => key.exportPublicKey("did")),
+  ]);
+  const data = await ok(
+    new Client({ handler: simpleFetchHandler({ service: pds }) }).get(
+      "com.atproto.space.getRecord",
+      {
+        params: { space, repo, collection, rkey },
+        headers: {
+          ...(await credentialHeaders(credential, repo)),
+          [MAC_REQUEST_HEADER]: formatMacRequest(RECORD_MAC_PROFILE, keyShare),
+        },
+      },
+    ),
   );
-  if (!signature) throw new Error("The PDS did not return a MAC");
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    await deriveSharedSecret(mac.keyShare, kemKey),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-  // The `sf` flag covers the header as re-serialized from its parsed form.
-  const serialized = [...fields].map(([name, value]) => `${name}=${value}`).join(", ");
-  const base = [
-    `"${profile}";sf: ${serialized}`,
-    `"@signature-params": ${mac.signatureParams}`,
-  ].join("\n");
-  return crypto.subtle.verify("HMAC", key, fromBase64(signature[1]), utf8(base));
+  return { uri: data.uri, cid: data.cid, value: data.value as JSONType };
 };
 
-/**
- * Checks the MAC on a record: that the `Atproto-Space-Record` header names this record, and
- * that the signature under the parameters we asked for covers that header.
- */
-const checkRecordMac = async (record: GetSpaceRecordResult, kemKey: KemKey) => {
-  if (!record.mac) throw new Error("The record was not fetched with a MAC");
-  const fields = macFields(record.mac);
-  if (
-    fields.get("uri") !== JSON.stringify(record.uri) ||
-    fields.get("cid") !== JSON.stringify(record.cid)
-  ) {
-    throw new Error("The record does not match its MAC");
-  }
-  return verifyMac(RECORD_MAC_PROFILE, record.mac, fields, kemKey);
-};
-
-/**
- * Checks a record from getSpaceRecord: that it is the requested record, that its MAC
- * proves it came from the author's repo host, and that its content matches its CID.
- * Throws with the reason when any check fails.
- */
-export const verifySpaceRecord = async (
+/** A record, or null when there's none; one that fails verification comes back marked so. */
+const readSpaceRecord = async (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
   collection: string,
   rkey: string,
-  record: GetSpaceRecordResult,
-): Promise<void> => {
-  if (record.uri !== `${space}/${repo}/${collection}/${rkey}`) {
-    throw new Error("The record URI does not match the requested record");
-  }
-
-  const kemKey = await resolveKemKey(repo, false);
-  if (!(await checkRecordMac(record, kemKey))) {
-    // The cached KEM key may have been rotated, so retry once with a fresh one.
-    const refreshed = await resolveKemKey(repo, true);
-    if (refreshed.multibase === kemKey.multibase) throw new Error("The record MAC is invalid");
-    const retried = await getSpaceRecord(auth, space, repo, collection, rkey);
-    if (retried.cid !== record.cid || !(await checkRecordMac(retried, refreshed))) {
-      throw new Error("The record MAC is invalid");
-    }
-  }
-
-  const computed = await CID.create(CID.CODEC_DCBOR, encode(record.value));
-  if (CID.toString(computed) !== record.cid) {
-    throw new Error("The record content does not match its CID");
+): Promise<GetSpaceRecordResult | null> => {
+  const args = [repo as Did, collection as Nsid, rkey as RecordKey] as const;
+  try {
+    const record = await readerFor(auth, space).getRecord<JSONType>(...args);
+    return record && { uri: record.uri, cid: record.cid, value: record.value, verified: true };
+  } catch (err) {
+    if (!isVerificationError(err)) throw err;
+    console.error("Record verification error:", err);
+    const record = await fetchUnverifiedRecord(auth, toSpaceRef(space), ...args);
+    return { ...record, verified: false, verifyError: describeVerificationError(err) };
   }
 };
 
-export const deleteSpaceRecord = async (
+export const getSpaceRecord = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
   collection: string,
   rkey: string,
-): Promise<void> => {
-  if (repo !== auth.sub) throw new Error("You can only delete your own Space records");
-
-  await oauthProcedure(auth, "com.atproto.space.deleteRecord", {
-    space,
-    repo,
-    collection,
-    rkey,
+): Promise<GetSpaceRecordResult> =>
+  call(async () => {
+    const record = await readSpaceRecord(auth, space, repo, collection, rkey);
+    if (!record) throw new Error("Record not found");
+    return record;
   });
-};
 
-export const createSpaceRecord = async (
+/** A blob in the space, checked against its CID. */
+export const getSpaceBlob = (
+  auth: OAuthUserAgent,
+  space: string,
+  repo: string,
+  cid: string,
+): Promise<Blob> =>
+  call(async () => {
+    const blob = await readerFor(auth, space).getBlob(repo as Did, cid);
+    if (!blob) throw new Error("Blob not found");
+    return new Blob([blob.bytes], { type: blob.contentType ?? "" });
+  });
+
+/**
+ * Downloads a repo in the Space as a STAR archive, as its host sent it. It's checked first: the
+ * commit's MAC shows it came from the author's repo host, and every record has to match it.
+ */
+export const downloadSpaceRepo = (
+  auth: OAuthUserAgent,
+  space: string,
+  repo: string,
+): Promise<Blob> =>
+  call(async () => {
+    // The reader checks the archive as it streams in; a copy of the response keeps its bytes.
+    let archive: Promise<Blob> | undefined;
+    const reader = readerFor(auth, space, async (input, init) => {
+      const response = await fetch(input, init);
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (response.ok && url.pathname === "/xrpc/com.atproto.space.getRepo") {
+        archive = response.clone().blob();
+        archive.catch(() => {});
+      }
+      return response;
+    });
+
+    const contents = await reader.streamRepo(repo as Did);
+    try {
+      // The records are checked against the commit once the last one is in.
+      for await (const _ of contents.records);
+    } finally {
+      await contents.dispose();
+    }
+    if (!archive) throw new Error("The repo host didn't send the repo");
+    return new Blob([await archive], { type: STAR_TYPE });
+  });
+
+// Writing, on the account's own PDS.
+
+export const deleteSpaceRecord = (
+  auth: OAuthUserAgent,
+  space: string,
+  repo: string,
+  collection: string,
+  rkey: string,
+): Promise<void> =>
+  call(async () => {
+    if (repo !== auth.sub) throw new Error("You can only delete your own Space records");
+    await ok(
+      pdsClient(auth).post("com.atproto.space.deleteRecord", {
+        input: {
+          space: toSpaceRef(space),
+          repo: repo as Did,
+          collection: collection as Nsid,
+          rkey: rkey as RecordKey,
+        },
+      }),
+    );
+  });
+
+export const createSpaceRecord = (
   auth: OAuthUserAgent,
   space: string,
   collection: string,
   record: JSONType,
   rkey?: string,
   validate?: boolean,
-): Promise<SpaceRecordWriteResult> => {
-  const data = await oauthProcedure(auth, "com.atproto.space.createRecord", {
-    space,
-    repo: auth.sub,
-    collection,
-    rkey,
-    validate,
-    record,
-  });
+): Promise<SpaceRecordWriteResult> =>
+  call(() =>
+    ok(
+      pdsClient(auth).post("com.atproto.space.createRecord", {
+        input: {
+          space: toSpaceRef(space),
+          repo: auth.sub,
+          collection: collection as Nsid,
+          rkey: rkey as RecordKey | undefined,
+          validate,
+          record: record as Record<string, unknown>,
+        },
+      }),
+    ),
+  );
 
-  return parseSpaceRecordWriteResult(data, "creation");
-};
-
-export const putSpaceRecord = async (
+export const putSpaceRecord = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
@@ -1142,152 +794,87 @@ export const putSpaceRecord = async (
   rkey: string,
   record: JSONType,
   validate?: boolean,
-): Promise<SpaceRecordWriteResult> => {
-  if (repo !== auth.sub) throw new Error("You can only edit your own Space records");
-
-  const data = await oauthProcedure(auth, "com.atproto.space.putRecord", {
-    space,
-    repo,
-    collection,
-    rkey,
-    validate,
-    record,
+): Promise<SpaceRecordWriteResult> =>
+  call(async () => {
+    if (repo !== auth.sub) throw new Error("You can only edit your own Space records");
+    return ok(
+      pdsClient(auth).post("com.atproto.space.putRecord", {
+        input: {
+          space: toSpaceRef(space),
+          repo: repo as Did,
+          collection: collection as Nsid,
+          rkey: rkey as RecordKey,
+          validate,
+          record: record as Record<string, unknown>,
+        },
+      }),
+    );
   });
-
-  return parseSpaceRecordWriteResult(data, "update");
-};
 
 const MAX_SPACE_WRITES = 200;
 
-export const deleteSpaceRecords = async (
+export const deleteSpaceRecords = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
   records: { collection: string; rkey: string }[],
-): Promise<void> => {
-  if (repo !== auth.sub) throw new Error("You can only delete your own Space records");
+): Promise<void> =>
+  call(async () => {
+    if (repo !== auth.sub) throw new Error("You can only delete your own Space records");
+    const ref = toSpaceRef(space);
 
-  for (let index = 0; index < records.length; index += MAX_SPACE_WRITES) {
-    const writes = records.slice(index, index + MAX_SPACE_WRITES).map((record) => ({
-      $type: "com.atproto.space.applyWrites#delete",
-      collection: record.collection,
-      rkey: record.rkey,
-    }));
-
-    await oauthProcedure(auth, "com.atproto.space.applyWrites", {
-      space,
-      repo,
-      writes,
-    });
-  }
-};
-
-export const getSpaceBlob = async (
-  auth: OAuthUserAgent,
-  space: string,
-  repo: string,
-  cid: string,
-): Promise<Blob> => {
-  const [pds, session] = await Promise.all([
-    resolveRepoHost(repo),
-    getSpaceCredential(auth, space),
-  ]);
-  const url = new URL("/xrpc/com.atproto.space.getBlob", pds);
-  url.search = new URLSearchParams({ space, repo, cid }).toString();
-  const response = await fetch(url, {
-    headers: {
-      ...(await spaceSignatureHeaders(session.key, session.credential, repo)),
-      accept: "*/*",
-    },
+    for (let index = 0; index < records.length; index += MAX_SPACE_WRITES) {
+      const writes = records.slice(index, index + MAX_SPACE_WRITES).map((record) => ({
+        $type: "com.atproto.space.applyWrites#delete" as const,
+        collection: record.collection as Nsid,
+        rkey: record.rkey as RecordKey,
+      }));
+      await ok(
+        pdsClient(auth).post("com.atproto.space.applyWrites", {
+          input: { space: ref, repo: repo as Did, writes },
+        }),
+      );
+    }
   });
 
-  if (!response.ok) {
-    const data = await readJson(response);
-    throw new Error(getErrorMessage(data, response.status));
-  }
-
-  return response.blob();
-};
-
 /** Deletes every record of yours in the Space. The owner's published policy and members stay. */
-export const clearSpaceRecords = async (auth: OAuthUserAgent, space: string): Promise<void> => {
-  await oauthProcedure(auth, "com.atproto.space.clearRecords", { space, repo: auth.sub });
-};
+export const clearSpaceRecords = (auth: OAuthUserAgent, space: string): Promise<void> =>
+  call(async () => {
+    await ok(
+      pdsClient(auth).post("com.atproto.space.clearRecords", {
+        input: { space: toSpaceRef(space), repo: auth.sub },
+      }),
+    );
+  });
 
 /**
  * Takes an account off the Space's writer list. It's added back if it writes here again, so
  * this tidies the list rather than banning anyone.
  */
-export const removeSpaceWriter = async (
+export const removeSpaceWriter = (
   auth: OAuthUserAgent,
   space: string,
   repo: string,
-): Promise<void> => {
-  assertSpaceAuthority(auth, space, "remove writers from");
-  await oauthProcedure(auth, "com.atproto.space.removeWriter", { space, repo });
-};
-
-const STAR_TYPE = "application/vnd.dasl.star";
-
-/**
- * Downloads a repo in the Space as a STAR archive. Its commit's MAC is checked, which shows
- * the archive's header came from the author's repo host; the records themselves aren't
- * checked against the commit.
- */
-export const downloadSpaceRepo = async (
-  auth: OAuthUserAgent,
-  space: string,
-  repo: string,
-  refreshKem = false,
-): Promise<Blob> => {
-  const [pds, keyShare, session, kemKey] = await Promise.all([
-    resolveRepoHost(repo),
-    createKeyShare(),
-    getSpaceCredential(auth, space),
-    resolveKemKey(repo, refreshKem),
-  ]);
-  const signatureParams = macParams(COMMIT_MAC_PROFILE, keyShare.did);
-  const url = new URL("/xrpc/com.atproto.space.getRepo", pds);
-  url.search = new URLSearchParams({ space, repo }).toString();
-  const response = await fetch(url, {
-    headers: {
-      ...(await spaceSignatureHeaders(session.key, session.credential, repo)),
-      "accept-signature": `mac=${signatureParams}`,
-      accept: STAR_TYPE,
-    },
+): Promise<void> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "remove writers from");
+    await ok(
+      pdsClient(auth).post("com.atproto.space.removeWriter", {
+        input: { space: toSpaceRef(space), repo: repo as Did },
+        as: null,
+      }),
+    );
   });
-  if (!response.ok) throw new SpaceRequestError(await readJson(response), response.status);
-
-  const mac: SpaceMac = {
-    covered: response.headers.get(COMMIT_MAC_PROFILE),
-    signatureInput: response.headers.get("signature-input"),
-    signature: response.headers.get("signature"),
-    signatureParams,
-    keyShare,
-  };
-  const fields = macFields(mac);
-  if (
-    fields.get("repo") !== JSON.stringify(repo) ||
-    fields.get("space") !== JSON.stringify(space)
-  ) {
-    throw new Error("The repo host returned a different repo than the one requested");
-  }
-  const archive = await response.blob();
-  if (!(await verifyMac(COMMIT_MAC_PROFILE, mac, fields, kemKey))) {
-    // The cached KEM key may have been rotated, so retry once with a fresh one.
-    if (!refreshKem) return downloadSpaceRepo(auth, space, repo, true);
-    throw new Error("The repo's commit MAC is invalid");
-  }
-  return archive;
-};
 
 /** The Space's policy and member list as a STAR archive, for moving it to another PDS. */
-export const exportSpaceMeta = async (auth: OAuthUserAgent, space: string): Promise<Blob> => {
-  assertSpaceAuthority(auth, space, "export");
-  const response = await auth.handle(
-    `/xrpc/com.atproto.space.exportSpaceMeta?${new URLSearchParams({ space })}`,
-    { headers: { accept: STAR_TYPE } },
-  );
-  if (!response.ok) throw new SpaceRequestError(await readJson(response), response.status);
-  return response.blob();
-};
+export const exportSpaceMeta = (auth: OAuthUserAgent, space: string): Promise<Blob> =>
+  call(async () => {
+    assertSpaceAuthority(auth, space, "export");
+    return ok(
+      pdsClient(auth).get("com.atproto.space.exportSpaceMeta", {
+        params: { space: toSpaceRef(space) },
+        headers: { accept: STAR_TYPE },
+        as: "blob",
+      }),
+    );
+  });

@@ -41,6 +41,7 @@ const DESCRIPTION_CLASS = "text-sm whitespace-pre-wrap text-neutral-700 dark:tex
 const RESOURCE_COLORS = {
   repo: "bg-green-500/10 text-green-700 dark:bg-green-400/10 dark:text-green-400",
   rpc: "bg-purple-500/10 text-purple-700 dark:bg-purple-400/10 dark:text-purple-400",
+  space: "bg-blue-500/10 text-blue-700 dark:bg-blue-400/10 dark:text-blue-400",
   default: "bg-neutral-500/10 text-neutral-700 dark:bg-neutral-400/10 dark:text-neutral-300",
 } as const;
 
@@ -231,13 +232,28 @@ function SchemaRefHoverCard(props: { refType: string; size: string; children: JS
 interface LexiconPermission {
   type: "permission";
   // NOTE: blob, account, and identity are not supported in lexicon schema context
-  resource: "repo" | "rpc" | "blob" | "account" | "identity";
+  resource: "repo" | "rpc" | "space" | "blob" | "account" | "identity";
   collection?: string[];
   action?: string[];
   lxm?: string[];
   aud?: string;
   inheritAud?: boolean;
+  // Space fields
+  spaceType?: string;
+  /** Whose spaces: `self`, `*` for anyone's, or a DID. */
+  authority?: string;
+  /** A space key, or `*` for any. */
+  skey?: string;
+  manage?: string[];
 }
+
+/** Permission resources a permission set can hold; the others aren't allowed in one. */
+const PERMISSION_SET_RESOURCES = new Set(["repo", "rpc", "space"]);
+
+const SPACE_AUTHORITY_NOTES: Record<string, string> = {
+  self: "the account's own spaces",
+  "*": "anyone's spaces",
+};
 
 export interface LexiconDef {
   type: string;
@@ -662,14 +678,58 @@ const PermissionRow = (props: { permission: LexiconPermission; index: number }) 
         </span>
       </div>
 
-      {/* Collections (for repo resource) */}
+      {/* Space type, and whose spaces and which keys (for space resource) */}
+      <Show when={props.permission.spaceType}>
+        <div class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-neutral-500 dark:text-neutral-400">
+            Space type:
+          </span>
+          <div class="flex flex-col items-start gap-1">
+            <NsidLink nsid={props.permission.spaceType!} />
+          </div>
+        </div>
+      </Show>
+      <Show when={props.permission.authority}>
+        {(authority) => (
+          <div class="flex items-center gap-2 text-xs">
+            <span class="font-semibold text-neutral-500 dark:text-neutral-400">Authority:</span>
+            <span class="font-mono">{authority()}</span>
+            <Show when={SPACE_AUTHORITY_NOTES[authority()]}>
+              <span class="text-neutral-500 dark:text-neutral-400">
+                ({SPACE_AUTHORITY_NOTES[authority()]})
+              </span>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={props.permission.skey}>
+        {(skey) => (
+          <div class="flex items-center gap-2 text-xs">
+            <span class="font-semibold text-neutral-500 dark:text-neutral-400">Space key:</span>
+            <span class="font-mono">{skey()}</span>
+            <Show when={skey() === "*"}>
+              <span class="text-neutral-500 dark:text-neutral-400">(any)</span>
+            </Show>
+          </div>
+        )}
+      </Show>
+
+      {/* Collections (for repo and space resources) */}
       <Show when={props.permission.collection && props.permission.collection.length > 0}>
         <div class="flex flex-col gap-1">
           <span class="text-xs font-semibold text-neutral-500 dark:text-neutral-400">
             Collections:
           </span>
           <div class="flex flex-col items-start gap-1">
-            <For each={props.permission.collection}>{(col) => <NsidLink nsid={col} />}</For>
+            <For each={props.permission.collection}>
+              {(col) =>
+                col === "*" ? (
+                  <span class="font-mono text-sm">* (any)</span>
+                ) : (
+                  <NsidLink nsid={col} />
+                )
+              }
+            </For>
           </div>
         </div>
       </Show>
@@ -683,6 +743,22 @@ const PermissionRow = (props: { permission: LexiconPermission; index: number }) 
               {(action) => (
                 <span class="dark:bg-dark-200 rounded bg-neutral-200/50 px-1.5 py-0.5 font-mono text-xs">
                   {action}
+                </span>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      {/* Space management (for space resource) */}
+      <Show when={props.permission.manage && props.permission.manage.length > 0}>
+        <div class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-neutral-500 dark:text-neutral-400">Manage:</span>
+          <div class="flex flex-wrap gap-1">
+            <For each={props.permission.manage}>
+              {(operation) => (
+                <span class="dark:bg-dark-200 rounded bg-neutral-200/50 px-1.5 py-0.5 font-mono text-xs">
+                  {operation}
                 </span>
               )}
             </For>
@@ -845,17 +921,14 @@ const DefSection = (props: {
       <Show
         when={
           props.def.permissions &&
-          props.def.permissions.filter((p) => p.resource === "repo" || p.resource === "rpc")
-            .length > 0
+          props.def.permissions.some((p) => PERMISSION_SET_RESOURCES.has(p.resource))
         }
       >
         <div class="flex flex-col gap-2">
           <h4 class={SECTION_HEADING_CLASS}>Permissions</h4>
           <div class={CONTAINER_CLASS}>
             <For
-              each={props.def.permissions!.filter(
-                (p) => p.resource === "repo" || p.resource === "rpc",
-              )}
+              each={props.def.permissions!.filter((p) => PERMISSION_SET_RESOURCES.has(p.resource))}
             >
               {(permission, index) => <PermissionRow permission={permission} index={index()} />}
             </For>
