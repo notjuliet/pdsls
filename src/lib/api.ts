@@ -15,12 +15,7 @@ import {
   PlcDidDocumentResolver,
   WellKnownHandleResolver,
 } from "@atcute/identity-resolver";
-import {
-  DohJsonLexiconAuthorityResolver,
-  InvalidLexiconSchemaError,
-  LexiconSchemaResolver,
-  type ResolvedSchema,
-} from "@atcute/lexicon-resolver";
+import { DohJsonLexiconAuthorityResolver, LexiconSchemaResolver } from "@atcute/lexicon-resolver";
 import { Did, Handle } from "@atcute/lexicons";
 import { AtprotoDid, isHandle, Nsid } from "@atcute/lexicons/syntax";
 import { verifyRecord } from "@atcute/repo";
@@ -28,7 +23,6 @@ import { createMemo } from "solid-js";
 import { createStore } from "solid-js/store";
 
 import { plcDirectory } from "../views/settings";
-import { parseLexiconDoc } from "./lexicon-doc.js";
 
 const proxyFetch = (rewrite: (url: URL) => string): typeof fetch => {
   return async (input, init) => {
@@ -199,20 +193,8 @@ const resolveLexiconAuthorityDirect = async (authority: string) => {
   return txtRecord.replace("did=", "");
 };
 
-const resolveLexiconSchema = async (authority: AtprotoDid, nsid: Nsid): Promise<ResolvedSchema> => {
-  try {
-    return await schemaResolver().resolve(authority, nsid);
-  } catch (err) {
-    // The resolver rejects what @atcute/lexicon-doc doesn't know yet, such as a space type
-    // declaration, so those are checked here instead, from the same verified record.
-    if (!(err instanceof InvalidLexiconSchemaError)) throw err;
-    const resolved = await resolveRawLexiconSchema(authority, nsid);
-    try {
-      return { ...resolved, schema: parseLexiconDoc(resolved.rawSchema) };
-    } catch {
-      throw err;
-    }
-  }
+const resolveLexiconSchema = async (authority: AtprotoDid, nsid: Nsid) => {
+  return await schemaResolver().resolve(authority, nsid);
 };
 
 const lexiconSchemaCollection = "com.atproto.lexicon.schema";
