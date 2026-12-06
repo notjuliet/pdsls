@@ -4,7 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 import solidPlugin from "vite-plugin-solid";
 
-import { OAUTH_SCOPE } from "./src/lib/site-metadata";
+import { OAUTH_SCOPE } from "./src/lib/site-metadata.ts";
 
 const SERVER_HOST = "127.0.0.1";
 const SERVER_PORT = 13213;
